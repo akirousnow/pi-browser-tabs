@@ -2,22 +2,44 @@
 
 让 **Pi Coding Agent**（`@earendil-works/pi-coding-agent`）支持在输入框中使用 `$` 快速 `@` 引用当前 Chrome 浏览器中的标签页，通过 **Chrome MV3 扩展 + 本地 Scoped CDP Relay** 安全桥接日常浏览器，并由 **`agent-browser`** 执行精准自动化操控。
 
+## 核心特性
+
+### 原生 `$` 标签页引用与智能补全
+- **中英文无空格触发**：在 Pi 输入框输入 `$`（如 `$git`、`$3000`、`检查$142`）即可唤起原生补全菜单，自动插入规范化标签 `$tab:<id>(<host>)`。
+- **MRU 智能排序与多维筛选**：优先按「最近使用（MRU）> 已挂载（`●`）> 当前激活（`★`）> 窗口顺序」排列；支持按标题、域名、URL 模糊匹配，以及纯数字 Tab ID 前缀匹配与 `$tab:` 前缀输入。
+- **快捷别名与多 Tab 协同**：支持 `$tab:active` 快速引用当前激活标签页；单条消息可同时引用多个标签页（自动去重），并按需自动挂载注入上下文。
+- **防误触机制**：自动跳过全大写环境变量（`$HOME`、`$PATH`、`${FOO}`）、已完成补全的 `$tab:<id>(...)`、转义写法 `\$tab:...` 以及无匹配项（如价格 `$100`）。
+
+### 单 Tab 作用域隔离与多层安全防护
+- **短期能力 Token（Capability Token）**：为每个 Tab 签发独立 `cap_` 短期 Token（30 分钟滑动续期，断开挂载或关闭 Tab 时立即吊销），作用域严格限定在单个 Tab 内；主 Relay Token 永不进入模型上下文与 Shell 历史，且 URL 采用无转义 `base64url` 编码。
+- **本地监听与 CSWSH 防御**：Relay 仅绑定 `127.0.0.1`，Token 校验使用恒定时间比较（`timingSafeEqual`），严格拦截跨站网页 `Origin` 请求，配置文件以 `0600` 权限原子写入。
+- **绝不误关日常浏览器**：CDP Router 主动拦截 `Browser.close`，仅断开当前 CDP WebSocket 会话，保障用户真实 Chrome 窗口安全。
+- **双授权模式与敏感页屏蔽**：
+  - 支持 **按需自动 Attach（`on-demand`）** 与 **仅手动白名单（`manual-allowlist`）** 两种模式，可在扩展 Popup 或网页右键菜单一键授权/撤销。
+  - 自动屏蔽浏览器内部协议（`chrome://`、`chrome-extension://`、`devtools://`、`about:` 等）、Chrome Web Store 及自定义**域名黑名单**（自动覆盖子域名）。
+- **空闲自动回收与紧急断开**：支持配置空闲自动释放时间（默认 10 分钟，仅在无活跃 CDP 连接时自动 Detach），也可随时一键释放单个或全部调试挂载。
+
+### 完整 CDP 路由与 `agent-browser` 深度协同
+- **复用日常登录态**：直接操作你已打开并登录的真实标签页，无需重新认证或启动独立无头浏览器。
+- **弹窗与子帧透明支持**：自动将当前作用域 Tab 打开的 `target="_blank"` / OAuth 弹窗（基于 `openerTabId`）纳入同一 CDP 作用域，并支持 OOPIF iframe / Worker 子会话路由。
+- **真实版本透传**：Chrome 扩展连接时上报真实 Chrome 版本号与 `User-Agent`，消除 `agent-browser` 过时版本告警。
+- **上下文引导与生命周期兜底**：
+  - 自动检测 `agent-browser` 安装状态，向模型注入每 Tab 独立命令前缀、无障碍快照（`snapshot -i`）与截图读图建议。
+  - 监听 `bash`/`powershell` 工具调用，若模型动态引用其他 Tab（`/cdp/.../tab/<id>`），在按需模式下自动补齐挂载。
+  - Tab 关闭或 Pi 会话退出时自动关闭对应 `agent-browser` session（`pi-tab-<tabId>`），防止孤儿进程残留。
+
+### 高可靠桥接与低干扰终端体验
+- **MV3 保活与秒级恢复**：结合 `chrome.alarms` 保活、标签页事件驱动重连、指数退避与 `chrome.storage.session` 状态恢复，重连后自动与 `chrome.debugger.getTargets()` 对账；工具栏徽章实时展示 `CFG` / `OFF` / `ON` / 已挂载数。
+- **共享守护进程与热升级**：多 Pi 实例共享同一个本地 Relay，启动时自动拉起；检测到协议版本变更时通过 `POST /api/shutdown` 自动热重启替换旧 Relay。
+- **一键剪贴板配对**：`/browser token` 与 `/browser rotate-token` 跨平台自动复制 Token 到剪贴板，Popup 支持「粘贴并连接」一键提取 Token 与端口完成配对。
+- **零占行 `pi-open-tui` 状态指示**：默认嵌入输入框下边框左侧（不额外占用终端行，自动适配窄屏紧凑模式，非 `pi-open-tui` 环境自动降级为状态栏），可通过 `/browser ui` 自由切换 5 种位置并持久化。
+
 ## 架构概览
 
 - `packages/protocol`：共享协议类型、`$tab:<id>(<host>)` 解析/格式化与受限 URL 校验。
-- `packages/relay-server`：本地共享 CDP Relay 守护进程（仅监听 `127.0.0.1`，默认端口 `19222`）：
-  - 提供单 Tab 隔离作用域 CDP 端点：`ws://127.0.0.1:<port>/cdp/<capToken>/tab/<tabId>`（按 Tab 签发 30 分钟滑动有效期短期能力 Token，主 Token 永不进入模型上下文与 Shell 历史）
-  - 自动将页面内 `target="_blank"` / OAuth 弹窗（`openerTabId`）纳入当前作用域，并支持 OOPIF iframe / Worker 子会话映射
-  - **拦截 `Browser.close`**：只断开当前会话，绝不误关用户真实 Chrome 浏览器
-  - 支持 `POST /api/shutdown` 真热重启与扩展升级后自动替换旧 Relay；校验 WebSocket `Origin` 与 Token 防御 CSWSH
-- `packages/chrome-extension`：Chrome Manifest V3 扩展：
-  - 实时同步标签页列表与真实 Chrome 版本号给本地 Relay（消除 `agent-browser` 过时版本告警）
-  - 通过 `chrome.debugger` 按需挂载指定 Tab，内置 MV3 Service Worker 保活、标签页事件驱动秒级重连与 `chrome.storage.session` 状态恢复
-  - Popup 支持「粘贴并连接」、切换「按需自动 Attach / 仅手动白名单」、域名黑名单与紧急 Detach；网页右键菜单支持一键允许/断开当前页
-- `packages/pi-extension`：Pi Coding Agent 扩展：
-  - 注册 `$` 原生自动补全触发器（支持 MRU 最近使用置顶、标题/域名/Tab ID 模糊筛选、`$tab:active` 快捷别名、不误触 `$HOME`/`$PATH`）
-  - 通过 `before_agent_start` 解析单/多个 `$tab:<id>(<host>)`，按需挂载并向模型注入短期 `cap_` Token 的 `agent-browser` 命令前缀与截图读图引导；Tab 关闭或退出会话时自动清理孤儿 `agent-browser` session
-  - 提供 `/browser` 命令（`/browser token` 自动复制剪贴板、`/browser ui` 切换边框状态位置）与 `pi-open-tui` 内联边框状态指示
+- `packages/relay-server`：本地共享 CDP Relay 守护进程（监听 `127.0.0.1`，默认端口 `19222`），负责单 Tab 作用域 CDP 路由（`ws://127.0.0.1:<port>/cdp/<capToken>/tab/<tabId>`）、`/json/*` 发现端点、CSWSH 鉴权、能力 Token 签发、空闲回收与热重启。
+- `packages/chrome-extension`：Chrome Manifest V3 扩展，负责标签页实时同步、`chrome.debugger` 按需挂载与命令转发、Popup 配置面板与网页右键菜单管理。
+- `packages/pi-extension`：Pi Coding Agent 扩展，负责 `$` 原生自动补全、`before_agent_start` 上下文注入、`tool_call` 自动挂载兜底、`/browser` 管理命令与 `pi-open-tui` 内联状态渲染。
 
 ## 快速开始
 
@@ -61,9 +83,9 @@ pi -e ./packages/pi-extension
 
 ### 5. 完成首次配对（仅需一次）
 
-1. 在 Pi 中运行 `/browser token`，复制显示的 **端口**（默认 `19222`）与 **Relay Token**（配置文件位于 `~/.pi/browser-relay/config.json`）。
-2. 点击 Chrome 工具栏中的 **Pi Browser Tabs Bridge** 图标，粘贴 Token，点击 **保存并连接**。
-3. 图标变为绿色 `ON` 且 Pi 底部状态栏显示 `Browser: Chrome (N tabs)` 即配对成功。
+1. 在 Pi 中运行 `/browser token`，显示的 **Relay Token** 会自动复制到剪贴板（默认端口 `19222`，配置文件位于 `~/.pi/browser-relay/config.json`）。
+2. 点击 Chrome 工具栏中的 **Pi Browser Tabs Bridge** 图标，点击 **粘贴并连接**（或手动填入 Token 后点击 **保存并连接**）。
+3. 图标变为绿色 `ON` 且 Pi 状态指示显示 `● Chrome N` 即配对成功。
 
 ## 日常使用
 
@@ -74,6 +96,7 @@ pi -e ./packages/pi-extension
   - `/browser status`：查看 Relay、Chrome 扩展与 `agent-browser` 状态
   - `/browser tabs`：交互式选择标签页插入到输入框
   - `/browser ui [bottom-left|bottom-right|top-left|top-right|hidden]`：切换状态指示在 `pi-open-tui` 输入框边框中的位置或彻底隐藏（默认嵌入下边框左侧，不额外占行）
-  - `/browser token`：查看配对端口与 Token
+  - `/browser token`：查看配对端口与 Token（自动复制到剪贴板）
   - `/browser attach <tabId>` / `/browser detach [tabId|all]`：手动挂载或释放调试条
-  - `/browser rotate-token`：轮换新 Token
+  - `/browser rotate-token`：轮换新 Token 并自动热重启 Relay
+  - `/browser restart`：手动重启并重新连接本地 Relay
