@@ -1,0 +1,452 @@
+import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
+import {
+  buildScopedCdpUrl,
+  type ExtToRelayMessage,
+  type RelayToExtMessage,
+  type TabInfo,
+} from "@pi-browser-tabs/protocol";
+import { createRelayServer, type RelayServerInstance } from "./server.js";
+
+function waitForOpen(ws: WebSocket): Promise<void> {
+  return new Promise((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+}
+
+function createCdpClient(url: string, headers?: Record<string, string>) {
+  const ws = new WebSocket(url, { headers });
+  const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  const events: Array<{ method: string; params?: any; sessionId?: string }> = [];
+  let nextId = 1;
+
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString("utf8"));
+    if (typeof msg.id === "number") {
+      const p = pending.get(msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      if (msg.error) {
+        p.reject(new Error(msg.error.message));
+      } else {
+        p.resolve(msg.result);
+      }
+    } else if (typeof msg.method === "string") {
+      events.push(msg);
+    }
+  });
+
+  return {
+    ws,
+    events,
+    ready: waitForOpen(ws),
+    send(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<any> {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        const payload: Record<string, unknown> = { id, method, params };
+        if (sessionId) payload.sessionId = sessionId;
+        ws.send(JSON.stringify(payload));
+      });
+    },
+    close(): Promise<void> {
+      return new Promise((resolve) => {
+        if (ws.readyState === WebSocket.CLOSED) return resolve();
+        ws.once("close", () => resolve());
+        ws.close();
+      });
+    },
+  };
+}
+
+describe("Relay Server + Scoped CDP Router", () => {
+  let relay: RelayServerInstance | null = null;
+  const openSockets: WebSocket[] = [];
+
+  afterEach(async () => {
+    for (const ws of openSockets.splice(0)) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    if (relay) {
+      await relay.close();
+      relay = null;
+    }
+  });
+
+  it("enforces Origin & token auth and isolates Scoped CDP to the requested tab", async () => {
+    const token = "test-secret-token-1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      heartbeatIntervalMs: 60_000,
+    });
+
+    // 1. Rejects non-extension Origin on /ext
+    await expect(
+      waitForOpen(
+        new WebSocket(`ws://127.0.0.1:${relay.port}/ext?token=${token}`, {
+          headers: { origin: "https://evil.example" },
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // 2. Rejects cross-origin web page on CDP endpoint
+    await expect(
+      waitForOpen(
+        new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, token, 101), {
+          headers: { origin: "https://evil.example" },
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // 3. Connects mock Chrome extension with chrome-extension:// Origin
+    const extWs = new WebSocket(`ws://127.0.0.1:${relay.port}/ext?token=${token}`, {
+      headers: { origin: "chrome-extension://mockextensionid123" },
+    });
+    openSockets.push(extWs);
+    await waitForOpen(extWs);
+
+    const attachedTabs = new Set<number>();
+    const receivedCommands: Array<{ tabId: number; sessionId?: string; method: string; params?: any }> = [];
+    let closedTabCount = 0;
+
+    const sendExt = (msg: ExtToRelayMessage) => extWs.send(JSON.stringify(msg));
+
+    extWs.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as RelayToExtMessage;
+      if (msg.type === "ping") {
+        sendExt({ type: "pong", ts: msg.ts });
+        return;
+      }
+      if (msg.type === "rpc.request") {
+        if (msg.method === "debugger.attach") {
+          const tabId = Number(msg.params?.tabId);
+          attachedTabs.add(tabId);
+          sendExt({
+            type: "rpc.response",
+            id: msg.id,
+            ok: true,
+            result: {
+              tabId,
+              targetInfo: {
+                targetId: `tab-${tabId}`,
+                type: "page",
+                title: tabId === 101 ? "Local App" : tabId === 303 ? "OAuth Popup" : "Secret Bank",
+                url:
+                  tabId === 101
+                    ? "http://localhost:3000"
+                    : tabId === 303
+                      ? "https://oauth.example/login"
+                      : "https://bank.example",
+                attached: true,
+                canAccessOpener: false,
+              },
+            },
+          });
+          return;
+        }
+        if (msg.method === "debugger.sendCommand") {
+          const tabId = Number(msg.params?.tabId);
+          const sessionId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : undefined;
+          const method = String(msg.params?.method);
+          receivedCommands.push({ tabId, sessionId, method, params: msg.params?.params });
+          sendExt({
+            type: "rpc.response",
+            id: msg.id,
+            ok: true,
+            result:
+              method === "Runtime.evaluate"
+                ? { result: { type: "string", value: sessionId ? `child:${sessionId}` : `root:${tabId}` } }
+                : {},
+          });
+          return;
+        }
+        if (msg.method === "tab.close") {
+          closedTabCount += 1;
+          sendExt({ type: "rpc.response", id: msg.id, ok: true, result: { closed: true } });
+        }
+      }
+    });
+
+    const mockTabs: TabInfo[] = [
+      {
+        tabId: 101,
+        windowId: 1,
+        index: 0,
+        title: "Local App",
+        url: "http://localhost:3000",
+        active: true,
+        pinned: false,
+        incognito: false,
+        attached: false,
+        allowed: false,
+        restricted: false,
+      },
+      {
+        tabId: 202,
+        windowId: 1,
+        index: 1,
+        title: "Secret Bank",
+        url: "https://bank.example",
+        active: false,
+        pinned: false,
+        incognito: false,
+        attached: false,
+        allowed: false,
+        restricted: false,
+      },
+    ];
+
+    sendExt({
+      type: "hello",
+      extensionId: "mockextensionid123",
+      version: "0.2.0",
+      browserProduct: "Chrome/158.0.8127.36",
+      userAgent: "Mozilla/5.0 Chrome/158.0.8127.36",
+      authMode: "on-demand",
+      blockedDomains: [],
+      idleDetachMinutes: 10,
+    });
+    sendExt({ type: "tabs.sync", tabs: mockTabs });
+
+    // Wait briefly for relay to ingest tabs.sync
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Attach tab 101 via API and verify it mints a short-lived per-tab capability token (not master token)
+    const attachRes = await fetch(`http://127.0.0.1:${relay.port}/api/tabs/101/attach`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(attachRes.status).toBe(200);
+    const attachBody = (await attachRes.json()) as { cdpToken: string; cdpUrl: string };
+    expect(attachBody.cdpToken).toMatch(/^cap_/);
+    expect(attachBody.cdpToken).not.toBe(token);
+
+    // Capability token for tab 101 must NOT access tab 202 or /api/tabs
+    await expect(
+      waitForOpen(new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, attachBody.cdpToken, 202))),
+    ).rejects.toThrow();
+    const apiWithCap = await fetch(`http://127.0.0.1:${relay.port}/api/tabs`, {
+      headers: { Authorization: `Bearer ${attachBody.cdpToken}` },
+    });
+    expect(apiWithCap.status).toBe(401);
+
+    // Verify /api/tabs with master token
+    const apiRes = await fetch(`http://127.0.0.1:${relay.port}/api/tabs`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(apiRes.status).toBe(200);
+    const apiBody = (await apiRes.json()) as { tabs: TabInfo[] };
+    expect(apiBody.tabs).toHaveLength(2);
+
+    // Connect scoped CDP client ONLY to tab 101 using the short-lived capability token
+    const cdp = createCdpClient(attachBody.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+
+    // Browser.getVersion reports the real Chrome version from extension hello
+    const ver = await cdp.send("Browser.getVersion");
+    expect(ver.product).toBe("Chrome/158.0.8127.36");
+
+    // Target.getTargets must ONLY expose tab-101, never tab-202
+    await cdp.send("Target.setDiscoverTargets", { discover: true });
+    const targets = await cdp.send("Target.getTargets");
+    expect(targets.targetInfos).toHaveLength(1);
+    expect(targets.targetInfos[0].targetId).toBe("tab-101");
+
+    // Popup / target="_blank" opened by tab 101 (openerTabId=101) auto-enrolls into scope
+    sendExt({
+      type: "tab.updated",
+      tab: {
+        tabId: 303,
+        windowId: 1,
+        openerTabId: 101,
+        index: 2,
+        title: "OAuth Popup",
+        url: "https://oauth.example/login",
+        active: true,
+        pinned: false,
+        incognito: false,
+        attached: false,
+        allowed: false,
+        restricted: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const targetsWithPopup = await cdp.send("Target.getTargets");
+    expect(targetsWithPopup.targetInfos.map((t: any) => t.targetId)).toEqual(["tab-101", "tab-303"]);
+    expect(cdp.events.some((e) => e.method === "Target.targetCreated" && e.params?.targetInfo?.targetId === "tab-303")).toBe(true);
+
+    // Trying to attach to out-of-scope tab-202 must fail
+    await expect(cdp.send("Target.attachToTarget", { targetId: "tab-202" })).rejects.toThrow(
+      /TAB_NOT_FOUND/,
+    );
+
+    // Target.setAutoAttach attaches tab 101 and emits Target.attachedToTarget
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    expect(attachedTabs.has(101)).toBe(true);
+    expect(attachedTabs.has(202)).toBe(false);
+
+    const attachedEvent = cdp.events.find((e) => e.method === "Target.attachedToTarget");
+    expect(attachedEvent).toBeDefined();
+    const rootSessionId = attachedEvent!.params.sessionId as string;
+
+    // Root session command routes to tab 101 without childSessionId
+    const evalRes = await cdp.send(
+      "Runtime.evaluate",
+      { expression: "document.title" },
+      rootSessionId,
+    );
+    expect(evalRes.result.value).toBe("root:101");
+
+    // Child OOPIF target event from Chrome extension maps to child session route
+    sendExt({
+      type: "debugger.event",
+      tabId: 101,
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "chrome-oopif-77",
+        targetInfo: {
+          targetId: "iframe-77",
+          type: "iframe",
+          title: "Embed",
+          url: "https://iframe.example",
+          attached: true,
+        },
+        waitingForDebugger: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const childAttachEv = cdp.events.find(
+      (e) => e.method === "Target.attachedToTarget" && e.params?.targetInfo?.targetId === "iframe-77",
+    );
+    expect(childAttachEv).toBeDefined();
+    const clientChildSid = childAttachEv!.params.sessionId as string;
+
+    const childEval = await cdp.send(
+      "Runtime.evaluate",
+      { expression: "location.href" },
+      clientChildSid,
+    );
+    expect(childEval.result.value).toBe("child:chrome-oopif-77");
+    expect(
+      receivedCommands.some((c) => c.tabId === 101 && c.sessionId === "chrome-oopif-77"),
+    ).toBe(true);
+
+    // Browser.close must be intercepted safely without closing any Chrome tab or extension
+    await cdp.send("Browser.close");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(closedTabCount).toBe(0);
+    expect(relay.extHub.isExtensionConnected()).toBe(true);
+  });
+
+  it("enforces manual-allowlist mode and restricted tabs", async () => {
+    const token = "manual-mode-token-9876543210";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+
+    const extWs = new WebSocket(`ws://127.0.0.1:${relay.port}/ext?token=${token}`);
+    openSockets.push(extWs);
+    await waitForOpen(extWs);
+
+    const sendExt = (msg: ExtToRelayMessage) => extWs.send(JSON.stringify(msg));
+    sendExt({
+      type: "hello",
+      extensionId: "test-ext",
+      version: "0.1.0",
+      authMode: "manual-allowlist",
+      blockedDomains: [],
+      idleDetachMinutes: 10,
+    });
+    sendExt({
+      type: "tabs.sync",
+      tabs: [
+        {
+          tabId: 10,
+          windowId: 1,
+          index: 0,
+          title: "Unallowed",
+          url: "https://example.com",
+          active: true,
+          pinned: false,
+          incognito: false,
+          attached: false,
+          allowed: false,
+          restricted: false,
+        },
+        {
+          tabId: 11,
+          windowId: 1,
+          index: 1,
+          title: "Extensions",
+          url: "chrome://extensions",
+          active: false,
+          pinned: false,
+          incognito: false,
+          attached: false,
+          allowed: true,
+          restricted: true,
+          restrictedReason: "Browser internal scheme (chrome:)",
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const r1 = await fetch(`http://127.0.0.1:${relay.port}/api/tabs/10/attach`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(r1.status).toBe(403);
+    expect((await r1.json()) as any).toMatchObject({ errorCode: "TAB_NOT_ALLOWED" });
+
+    const r2 = await fetch(`http://127.0.0.1:${relay.port}/api/tabs/11/attach`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(r2.status).toBe(403);
+    expect((await r2.json()) as any).toMatchObject({ errorCode: "TAB_RESTRICTED" });
+  });
+
+  it("supports authenticated POST /api/shutdown for hot-restart", async () => {
+    let shutdownCalled = false;
+    const token = "shutdown_test_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+      onShutdownRequested: () => {
+        shutdownCalled = true;
+      },
+    });
+
+    const unauth = await fetch(`http://127.0.0.1:${relay.port}/api/shutdown`, { method: "POST" });
+    expect(unauth.status).toBe(401);
+    expect(shutdownCalled).toBe(false);
+
+    const auth = await fetch(`http://127.0.0.1:${relay.port}/api/shutdown`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(auth.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(shutdownCalled).toBe(true);
+  });
+});

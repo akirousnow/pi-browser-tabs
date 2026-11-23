@@ -1,0 +1,26 @@
+{
+  "name": "pi-browser-tabs",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Pi Coding Agent extension for @-mentioning live Chrome tabs with $ and controlling them via agent-browser + Chrome MV3 extension.",
+  "packageManager": "pnpm@12.18.0",
+  "pi": {
+    "extensions": [
+      "./packages/pi-extension/dist/index.js"
+    ]
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "relay": "pnpm --filter @pi-browser-tabs/relay-server start",
+    "clean": "pnpm -r clean"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}

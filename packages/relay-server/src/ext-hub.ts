@@ -1,0 +1,645 @@
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import type { WebSocket } from "ws";
+import {
+  DEFAULT_CAP_TOKEN_TTL_MS,
+  DEFAULT_IDLE_DETACH_MINUTES,
+  PROTOCOL_VERSION,
+  type AuthMode,
+  type CdpTargetInfo,
+  type ErrorCode,
+  type ExtRpcMethod,
+  type ExtToRelayMessage,
+  type RelayStatus,
+  type RelayToExtMessage,
+  type TabInfo,
+} from "@pi-browser-tabs/protocol";
+import { safeTokenEquals } from "./auth.js";
+
+export class RelayRpcError extends Error {
+  readonly code: ErrorCode;
+  constructor(code: ErrorCode, message: string) {
+    super(message);
+    this.name = "RelayRpcError";
+    this.code = code;
+  }
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (error: RelayRpcError) => void;
+  timer: NodeJS.Timeout;
+}
+
+export interface DebuggerEventPayload {
+  tabId: number;
+  sessionId?: string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface ExtHubOptions {
+  host: string;
+  port: number;
+  rpcTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  idleCheckIntervalMs?: number;
+  capTokenTtlMs?: number;
+}
+
+interface ScopedCapToken {
+  token: string;
+  expiresAt: number;
+}
+
+const FALLBACK_BROWSER_PRODUCT = "Chrome/158.0.0.0";
+const FALLBACK_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+
+export class ExtHub extends EventEmitter {
+  private ws: WebSocket | null = null;
+  private extensionId: string | undefined;
+  private browserProduct = FALLBACK_BROWSER_PRODUCT;
+  private userAgent = FALLBACK_USER_AGENT;
+  private authMode: AuthMode = "on-demand";
+  private blockedDomains: string[] = [];
+  private idleDetachMinutes = DEFAULT_IDLE_DETACH_MINUTES;
+
+  private readonly tabs = new Map<number, TabInfo>();
+  private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly pendingAttaches = new Map<number, Promise<CdpTargetInfo>>();
+  private readonly lastActivityAt = new Map<number, number>();
+  private readonly activeCdpRefs = new Map<number, number>();
+  private readonly tabCapTokens = new Map<number, ScopedCapToken>();
+
+  private lastPongAt = 0;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+
+  private readonly host: string;
+  private port: number;
+  private readonly rpcTimeoutMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly idleCheckIntervalMs: number;
+  private readonly capTokenTtlMs: number;
+
+  constructor(options: ExtHubOptions) {
+    super();
+    this.host = options.host;
+    this.port = options.port;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30_000;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 35_000;
+    this.idleCheckIntervalMs = options.idleCheckIntervalMs ?? 30_000;
+    this.capTokenTtlMs = options.capTokenTtlMs ?? DEFAULT_CAP_TOKEN_TTL_MS;
+
+    this.idleTimer = setInterval(() => {
+      void this.reapIdleAttachedTabs();
+    }, this.idleCheckIntervalMs);
+    this.idleTimer.unref();
+  }
+
+  getBrowserVersionInfo(): { product: string; userAgent: string } {
+    return {
+      product: this.browserProduct,
+      userAgent: this.userAgent,
+    };
+  }
+
+  /**
+   * Issue or slide-renew a short-lived capability token strictly scoped to one tabId.
+   * Keeps the master relay token out of LLM context and shell histories while keeping
+   * a stable URL across consecutive commands in the same `agent-browser` session.
+   */
+  issueTabCapToken(tabId: number): { token: string; expiresAt: number } {
+    const now = Date.now();
+    const existing = this.tabCapTokens.get(tabId);
+    if (existing && existing.expiresAt > now) {
+      existing.expiresAt = now + this.capTokenTtlMs;
+      return { token: existing.token, expiresAt: existing.expiresAt };
+    }
+    const token = `cap_${crypto.randomBytes(18).toString("base64url")}`;
+    const expiresAt = now + this.capTokenTtlMs;
+    this.tabCapTokens.set(tabId, { token, expiresAt });
+    return { token, expiresAt };
+  }
+
+  verifyTabCapToken(provided: string, tabId: number): boolean {
+    const entry = this.tabCapTokens.get(tabId);
+    if (!entry) return false;
+    const now = Date.now();
+    if (entry.expiresAt <= now) {
+      this.tabCapTokens.delete(tabId);
+      return false;
+    }
+    if (!safeTokenEquals(provided, entry.token)) {
+      return false;
+    }
+    entry.expiresAt = now + this.capTokenTtlMs;
+    return true;
+  }
+
+  revokeTabCapToken(tabId: number): void {
+    this.tabCapTokens.delete(tabId);
+  }
+
+  setBoundPort(port: number): void {
+    this.port = port;
+  }
+
+  isExtensionConnected(): boolean {
+    return this.ws !== null && this.ws.readyState === 1;
+  }
+
+  getStatus(): RelayStatus {
+    const attachedTabIds: number[] = [];
+    for (const tab of this.tabs.values()) {
+      if (tab.attached) attachedTabIds.push(tab.tabId);
+    }
+    return {
+      version: PROTOCOL_VERSION,
+      host: this.host,
+      port: this.port,
+      pid: process.pid,
+      extensionConnected: this.isExtensionConnected(),
+      extensionId: this.extensionId,
+      authMode: this.authMode,
+      tabCount: this.tabs.size,
+      attachedTabIds,
+      blockedDomains: [...this.blockedDomains],
+      idleDetachMinutes: this.idleDetachMinutes,
+    };
+  }
+
+  getTabs(): TabInfo[] {
+    return [...this.tabs.values()].sort((a, b) => {
+      if (a.windowId !== b.windowId) return a.windowId - b.windowId;
+      return a.index - b.index;
+    });
+  }
+
+  getTab(tabId: number): TabInfo | undefined {
+    return this.tabs.get(tabId);
+  }
+
+  getActiveTab(): TabInfo | undefined {
+    const activeTabs = [...this.tabs.values()].filter((t) => t.active);
+    if (activeTabs.length === 0) return undefined;
+    activeTabs.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
+    return activeTabs[0];
+  }
+
+  incrementCdpRef(tabId: number): void {
+    this.activeCdpRefs.set(tabId, (this.activeCdpRefs.get(tabId) ?? 0) + 1);
+    this.touchTabActivity(tabId);
+  }
+
+  decrementCdpRef(tabId: number): void {
+    const current = this.activeCdpRefs.get(tabId) ?? 0;
+    if (current <= 1) {
+      this.activeCdpRefs.delete(tabId);
+    } else {
+      this.activeCdpRefs.set(tabId, current - 1);
+    }
+    this.touchTabActivity(tabId);
+  }
+
+  touchTabActivity(tabId: number): void {
+    this.lastActivityAt.set(tabId, Date.now());
+  }
+
+  handleExtensionConnection(ws: WebSocket): void {
+    // Replace any previous extension socket cleanly.
+    if (this.ws && this.ws !== ws) {
+      const old = this.ws;
+      this.ws = null;
+      this.stopHeartbeat();
+      try {
+        old.close(4001, "Replaced by newer extension connection");
+      } catch {
+        // ignore
+      }
+      this.rejectAllPending("EXTENSION_DISCONNECTED", "Chrome extension reconnected");
+    }
+
+    this.ws = ws;
+    this.lastPongAt = Date.now();
+    this.startHeartbeat();
+
+    ws.on("message", (raw) => {
+      this.handleRawMessage(raw.toString("utf8"));
+    });
+
+    ws.on("close", () => {
+      if (this.ws === ws) {
+        this.ws = null;
+        this.extensionId = undefined;
+        this.stopHeartbeat();
+        this.tabs.clear();
+        this.lastActivityAt.clear();
+        this.pendingAttaches.clear();
+        this.tabCapTokens.clear();
+        this.rejectAllPending("EXTENSION_DISCONNECTED", "Chrome extension disconnected");
+        this.emit("tabsChanged", this.getTabs());
+        this.emit("statusChanged", this.getStatus());
+      }
+    });
+
+    ws.on("error", () => {
+      // close event handles cleanup
+    });
+
+    this.emit("statusChanged", this.getStatus());
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.ws || this.ws.readyState !== 1) return;
+      if (Date.now() - this.lastPongAt > this.heartbeatTimeoutMs) {
+        try {
+          this.ws.terminate();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.sendToExt({ type: "ping", ts: Date.now() });
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private sendToExt(msg: RelayToExtMessage): void {
+    if (!this.ws || this.ws.readyState !== 1) {
+      throw new RelayRpcError("EXTENSION_DISCONNECTED", "Chrome extension is not connected");
+    }
+    this.ws.send(JSON.stringify(msg));
+  }
+
+  private handleRawMessage(raw: string): void {
+    let msg: ExtToRelayMessage;
+    try {
+      msg = JSON.parse(raw) as ExtToRelayMessage;
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "pong": {
+        this.lastPongAt = Date.now();
+        break;
+      }
+      case "hello": {
+        this.lastPongAt = Date.now();
+        this.extensionId = msg.extensionId;
+        if (msg.browserProduct) {
+          this.browserProduct = msg.browserProduct;
+        }
+        if (msg.userAgent) {
+          this.userAgent = msg.userAgent;
+        }
+        this.authMode = msg.authMode;
+        this.blockedDomains = [...msg.blockedDomains];
+        this.idleDetachMinutes = msg.idleDetachMinutes;
+        this.emit("statusChanged", this.getStatus());
+        break;
+      }
+      case "settings.updated": {
+        this.authMode = msg.authMode;
+        this.blockedDomains = [...msg.blockedDomains];
+        this.idleDetachMinutes = msg.idleDetachMinutes;
+        this.emit("statusChanged", this.getStatus());
+        break;
+      }
+      case "tabs.sync": {
+        this.tabs.clear();
+        for (const tab of msg.tabs) {
+          this.tabs.set(tab.tabId, tab);
+          if (tab.attached && !this.lastActivityAt.has(tab.tabId)) {
+            this.lastActivityAt.set(tab.tabId, Date.now());
+          }
+        }
+        this.emit("tabsChanged", this.getTabs());
+        this.emit("statusChanged", this.getStatus());
+        break;
+      }
+      case "tab.updated": {
+        const prev = this.tabs.get(msg.tab.tabId);
+        const merged: TabInfo = {
+          ...msg.tab,
+          openerTabId: msg.tab.openerTabId ?? prev?.openerTabId,
+          lastActiveAt: msg.tab.active ? Date.now() : prev?.lastActiveAt,
+        };
+        this.tabs.set(merged.tabId, merged);
+        if (!prev) {
+          this.emit("tabCreated", merged);
+        }
+        this.emit("tabUpdated", merged);
+        this.emit("tabsChanged", this.getTabs());
+        if (prev?.attached !== merged.attached) {
+          this.emit("statusChanged", this.getStatus());
+        }
+        break;
+      }
+      case "tab.removed": {
+        const existed = this.tabs.delete(msg.tabId);
+        this.lastActivityAt.delete(msg.tabId);
+        this.pendingAttaches.delete(msg.tabId);
+        this.tabCapTokens.delete(msg.tabId);
+        if (existed) {
+          this.emit("tabRemoved", msg.tabId);
+          this.emit("tabsChanged", this.getTabs());
+          this.emit("statusChanged", this.getStatus());
+        }
+        break;
+      }
+      case "tab.activated": {
+        const now = Date.now();
+        for (const tab of this.tabs.values()) {
+          if (tab.windowId === msg.windowId) {
+            tab.active = tab.tabId === msg.tabId;
+            if (tab.active) {
+              tab.lastActiveAt = now;
+            }
+          }
+        }
+        this.emit("tabsChanged", this.getTabs());
+        break;
+      }
+      case "debugger.event": {
+        this.touchTabActivity(msg.tabId);
+        this.emit("debuggerEvent", {
+          tabId: msg.tabId,
+          sessionId: msg.sessionId,
+          method: msg.method,
+          params: msg.params,
+        } satisfies DebuggerEventPayload);
+        break;
+      }
+      case "debugger.detached": {
+        const tab = this.tabs.get(msg.tabId);
+        if (tab) {
+          tab.attached = false;
+        }
+        this.lastActivityAt.delete(msg.tabId);
+        this.tabCapTokens.delete(msg.tabId);
+        this.emit("debuggerDetached", { tabId: msg.tabId, reason: msg.reason });
+        this.emit("tabsChanged", this.getTabs());
+        this.emit("statusChanged", this.getStatus());
+        break;
+      }
+      case "rpc.response": {
+        const pending = this.pendingRpcs.get(msg.id);
+        if (!pending) break;
+        clearTimeout(pending.timer);
+        this.pendingRpcs.delete(msg.id);
+        if (msg.ok) {
+          pending.resolve(msg.result);
+        } else {
+          pending.reject(new RelayRpcError(msg.errorCode, msg.errorMessage));
+        }
+        break;
+      }
+    }
+  }
+
+  private rejectAllPending(code: ErrorCode, message: string): void {
+    for (const [id, pending] of this.pendingRpcs) {
+      clearTimeout(pending.timer);
+      pending.reject(new RelayRpcError(code, message));
+      this.pendingRpcs.delete(id);
+    }
+  }
+
+  callExt<T = unknown>(
+    method: ExtRpcMethod,
+    params?: Record<string, unknown>,
+    timeoutMs = this.rpcTimeoutMs,
+  ): Promise<T> {
+    if (!this.isExtensionConnected()) {
+      return Promise.reject(
+        new RelayRpcError("EXTENSION_DISCONNECTED", "Chrome extension is not connected to relay"),
+      );
+    }
+
+    const id = crypto.randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id);
+        reject(new RelayRpcError("TIMEOUT", `Extension RPC timed out: ${method}`));
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingRpcs.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToExt({ type: "rpc.request", id, method, params });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(id);
+        reject(
+          err instanceof RelayRpcError
+            ? err
+            : new RelayRpcError("INTERNAL_ERROR", String(err)),
+        );
+      }
+    });
+  }
+
+  assertTabAttachable(tabId: number): TabInfo {
+    const tab = this.tabs.get(tabId);
+    if (!tab) {
+      throw new RelayRpcError("TAB_NOT_FOUND", `Chrome tab ${tabId} not found or already closed`);
+    }
+    if (tab.restricted) {
+      throw new RelayRpcError(
+        "TAB_RESTRICTED",
+        `Chrome tab ${tabId} is restricted: ${tab.restrictedReason ?? tab.url}`,
+      );
+    }
+    if (this.authMode === "manual-allowlist" && !tab.allowed) {
+      throw new RelayRpcError(
+        "TAB_NOT_ALLOWED",
+        `Chrome tab ${tabId} is not allowed in manual-allowlist mode. Enable it in the Chrome extension popup first.`,
+      );
+    }
+    return tab;
+  }
+
+  async ensureAttached(tabId: number): Promise<CdpTargetInfo> {
+    const tab = this.assertTabAttachable(tabId);
+    this.touchTabActivity(tabId);
+
+    if (tab.attached) {
+      return toCdpTargetInfo(tab);
+    }
+
+    const inflight = this.pendingAttaches.get(tabId);
+    if (inflight) {
+      return inflight;
+    }
+
+    const promise = (async () => {
+      try {
+        const res = await this.callExt<{ tabId: number; targetInfo: CdpTargetInfo }>(
+          "debugger.attach",
+          { tabId },
+        );
+        const updated = this.tabs.get(tabId);
+        if (updated) {
+          updated.attached = true;
+        }
+        this.touchTabActivity(tabId);
+        this.emit("tabsChanged", this.getTabs());
+        this.emit("statusChanged", this.getStatus());
+        return res.targetInfo;
+      } finally {
+        this.pendingAttaches.delete(tabId);
+      }
+    })();
+
+    this.pendingAttaches.set(tabId, promise);
+    return promise;
+  }
+
+  async detachTab(tabId: number): Promise<boolean> {
+    if (!this.isExtensionConnected()) return false;
+    const res = await this.callExt<{ detached: boolean }>("debugger.detach", { tabId });
+    const tab = this.tabs.get(tabId);
+    if (tab) {
+      tab.attached = false;
+    }
+    this.lastActivityAt.delete(tabId);
+    this.tabCapTokens.delete(tabId);
+    this.emit("tabsChanged", this.getTabs());
+    this.emit("statusChanged", this.getStatus());
+    return res.detached;
+  }
+
+  async detachAll(): Promise<number[]> {
+    const detached: number[] = [];
+    for (const tab of this.tabs.values()) {
+      if (tab.attached) {
+        try {
+          await this.detachTab(tab.tabId);
+          detached.push(tab.tabId);
+        } catch {
+          // continue detaching others
+        }
+      }
+    }
+    return detached;
+  }
+
+  async sendCdpCommand(
+    tabId: number,
+    method: string,
+    params?: Record<string, unknown>,
+    sessionId?: string,
+  ): Promise<unknown> {
+    this.touchTabActivity(tabId);
+    return this.callExt("debugger.sendCommand", {
+      tabId,
+      sessionId,
+      method,
+      params,
+    });
+  }
+
+  async createTab(url?: string, active = false): Promise<TabInfo> {
+    const tab = await this.callExt<TabInfo>("tab.create", { url, active });
+    this.tabs.set(tab.tabId, tab);
+    this.emit("tabsChanged", this.getTabs());
+    this.emit("statusChanged", this.getStatus());
+    return tab;
+  }
+
+  async activateTab(tabId: number): Promise<TabInfo> {
+    const tab = await this.callExt<TabInfo>("tab.activate", { tabId });
+    this.tabs.set(tab.tabId, tab);
+    this.emit("tabsChanged", this.getTabs());
+    return tab;
+  }
+
+  async closeTab(tabId: number): Promise<boolean> {
+    const res = await this.callExt<{ closed: boolean }>("tab.close", { tabId });
+    this.tabs.delete(tabId);
+    this.lastActivityAt.delete(tabId);
+    this.emit("tabsChanged", this.getTabs());
+    this.emit("statusChanged", this.getStatus());
+    return res.closed;
+  }
+
+  private async reapIdleAttachedTabs(): Promise<void> {
+    if (!this.isExtensionConnected() || this.idleDetachMinutes <= 0) {
+      return;
+    }
+    const maxIdleMs = this.idleDetachMinutes * 60_000;
+    const now = Date.now();
+    for (const tab of this.tabs.values()) {
+      if (!tab.attached) continue;
+      if ((this.activeCdpRefs.get(tab.tabId) ?? 0) > 0) continue;
+      const last = this.lastActivityAt.get(tab.tabId) ?? 0;
+      if (now - last >= maxIdleMs) {
+        try {
+          await this.detachTab(tab.tabId);
+        } catch {
+          // ignore transient detach errors
+        }
+      }
+    }
+  }
+
+  dispose(): void {
+    this.stopHeartbeat();
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = null;
+    }
+    this.rejectAllPending("EXTENSION_DISCONNECTED", "Relay server shutting down");
+    if (this.ws) {
+      try {
+        this.ws.close(1001, "Relay shutting down");
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+  }
+}
+
+export function toTargetId(tabId: number): string {
+  return `tab-${tabId}`;
+}
+
+export function parseTargetId(targetId: string | undefined): number | null {
+  if (!targetId) return null;
+  const match = targetId.match(/^(?:tab-)?(\d+)$/);
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function toCdpTargetInfo(tab: TabInfo): CdpTargetInfo {
+  return {
+    targetId: toTargetId(tab.tabId),
+    type: "page",
+    title: tab.title || "",
+    url: tab.url || "about:blank",
+    attached: tab.attached,
+    canAccessOpener: false,
+  };
+}

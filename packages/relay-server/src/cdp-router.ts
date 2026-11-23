@@ -1,0 +1,719 @@
+import crypto from "node:crypto";
+import type { WebSocket } from "ws";
+import type { CdpTargetInfo, TabInfo } from "@pi-browser-tabs/protocol";
+import {
+  type DebuggerEventPayload,
+  type ExtHub,
+  RelayRpcError,
+  parseTargetId,
+  toCdpTargetInfo,
+  toTargetId,
+} from "./ext-hub.js";
+
+export type CdpClientScope =
+  | { kind: "tab"; primaryTabId: number; allowedTabIds: Set<number> }
+  | { kind: "all" };
+
+interface CdpRequestMessage {
+  id: number;
+  method: string;
+  params?: Record<string, unknown>;
+  sessionId?: string;
+}
+
+interface SessionRoute {
+  tabId: number;
+  childSessionId?: string;
+}
+
+interface CdpClientState {
+  id: string;
+  ws: WebSocket;
+  scope: CdpClientScope;
+  discoverTargets: boolean;
+  autoAttach: boolean;
+  directPageMode: boolean;
+  /** tabId -> synthetic root sessionId assigned to this client */
+  rootSessionsByTab: Map<number, string>;
+  /** clientSessionId -> { tabId, childSessionId? } */
+  sessionRoutes: Map<string, SessionRoute>;
+  /** `${tabId}:${extChildSessionId}` -> clientSessionId */
+  childReverseMap: Map<string, string>;
+  /** tabs for which we incremented extHub CDP refcount */
+  heldTabRefs: Set<number>;
+}
+
+export class CdpRouter {
+  private readonly clients = new Set<CdpClientState>();
+  private readonly extHub: ExtHub;
+
+  constructor(extHub: ExtHub) {
+    this.extHub = extHub;
+
+    extHub.on("debuggerEvent", (payload: DebuggerEventPayload) => {
+      this.handleExtensionDebuggerEvent(payload);
+    });
+
+    extHub.on("debuggerDetached", ({ tabId, reason }: { tabId: number; reason: string }) => {
+      this.handleExtensionDebuggerDetached(tabId, reason);
+    });
+
+    extHub.on("tabCreated", (tab: TabInfo) => {
+      this.handleTabCreated(tab);
+    });
+
+    extHub.on("tabUpdated", (tab: TabInfo) => {
+      this.handleTabUpdated(tab);
+    });
+
+    extHub.on("tabRemoved", (tabId: number) => {
+      this.handleTabRemoved(tabId);
+    });
+  }
+
+  handleConnection(ws: WebSocket, scope: CdpClientScope): void {
+    const client: CdpClientState = {
+      id: crypto.randomBytes(4).toString("hex"),
+      ws,
+      scope,
+      discoverTargets: false,
+      autoAttach: false,
+      directPageMode: false,
+      rootSessionsByTab: new Map(),
+      sessionRoutes: new Map(),
+      childReverseMap: new Map(),
+      heldTabRefs: new Set(),
+    };
+
+    this.clients.add(client);
+
+    ws.on("message", (raw) => {
+      void this.handleClientMessage(client, raw.toString("utf8"));
+    });
+
+    ws.on("close", () => {
+      this.cleanupClient(client);
+    });
+
+    ws.on("error", () => {
+      this.cleanupClient(client);
+    });
+  }
+
+  private cleanupClient(client: CdpClientState): void {
+    if (!this.clients.delete(client)) return;
+    for (const tabId of client.heldTabRefs) {
+      this.extHub.decrementCdpRef(tabId);
+    }
+    client.heldTabRefs.clear();
+    client.rootSessionsByTab.clear();
+    client.sessionRoutes.clear();
+    client.childReverseMap.clear();
+  }
+
+  private sendJson(ws: WebSocket, payload: unknown): void {
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify(payload));
+    }
+  }
+
+  private sendResult(ws: WebSocket, id: number, result: unknown, sessionId?: string): void {
+    const msg: Record<string, unknown> = { id, result: result ?? {} };
+    if (sessionId) msg.sessionId = sessionId;
+    this.sendJson(ws, msg);
+  }
+
+  private sendError(
+    ws: WebSocket,
+    id: number,
+    code: number,
+    message: string,
+    sessionId?: string,
+  ): void {
+    const msg: Record<string, unknown> = { id, error: { code, message } };
+    if (sessionId) msg.sessionId = sessionId;
+    this.sendJson(ws, msg);
+  }
+
+  private isTabInScope(client: CdpClientState, tabId: number): boolean {
+    if (client.scope.kind === "all") return true;
+    return client.scope.allowedTabIds.has(tabId);
+  }
+
+  private getScopedTabs(client: CdpClientState): TabInfo[] {
+    const allTabs = this.extHub.getTabs();
+    if (client.scope.kind === "all") {
+      return allTabs.filter((t) => !t.restricted);
+    }
+    const { primaryTabId, allowedTabIds } = client.scope;
+    const filtered = allTabs.filter((t) => allowedTabIds.has(t.tabId));
+    // Ensure primaryTabId always comes first so CDP clients pick it as default page.
+    filtered.sort((a, b) => {
+      if (a.tabId === primaryTabId) return -1;
+      if (b.tabId === primaryTabId) return 1;
+      return a.index - b.index;
+    });
+    return filtered;
+  }
+
+  private holdTabRef(client: CdpClientState, tabId: number): void {
+    if (!client.heldTabRefs.has(tabId)) {
+      client.heldTabRefs.add(tabId);
+      this.extHub.incrementCdpRef(tabId);
+    }
+  }
+
+  private releaseTabRef(client: CdpClientState, tabId: number): void {
+    if (client.heldTabRefs.delete(tabId)) {
+      this.extHub.decrementCdpRef(tabId);
+    }
+  }
+
+  private async attachTabForClient(
+    client: CdpClientState,
+    tabId: number,
+    emitAttachedEvent: boolean,
+  ): Promise<{ sessionId: string; targetInfo: CdpTargetInfo }> {
+    const targetInfo = await this.extHub.ensureAttached(tabId);
+    this.holdTabRef(client, tabId);
+
+    let sessionId = client.rootSessionsByTab.get(tabId);
+    const isNew = !sessionId;
+    if (!sessionId) {
+      sessionId = `pi-s-${client.id}-${tabId}`;
+      client.rootSessionsByTab.set(tabId, sessionId);
+      client.sessionRoutes.set(sessionId, { tabId });
+    }
+
+    // Best-effort enable flat child target auto-attach for OOPIFs/workers inside Chrome tab.
+    if (isNew) {
+      void this.extHub
+        .sendCdpCommand(tabId, "Target.setAutoAttach", {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        })
+        .catch(() => {
+          // Some Chrome versions or special pages may ignore/reject nested setAutoAttach
+        });
+    }
+
+    const attachedInfo: CdpTargetInfo = { ...targetInfo, attached: true };
+    if (emitAttachedEvent && isNew) {
+      this.sendJson(client.ws, {
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId,
+          targetInfo: attachedInfo,
+          waitingForDebugger: false,
+        },
+      });
+    }
+
+    return { sessionId, targetInfo: attachedInfo };
+  }
+
+  private async handleClientMessage(client: CdpClientState, raw: string): Promise<void> {
+    let msg: CdpRequestMessage;
+    try {
+      msg = JSON.parse(raw) as CdpRequestMessage;
+    } catch {
+      return;
+    }
+
+    if (typeof msg.id !== "number" || typeof msg.method !== "string") {
+      return;
+    }
+
+    try {
+      if (msg.sessionId) {
+        await this.handleSessionCommand(client, msg);
+      } else {
+        await this.handleRootCommand(client, msg);
+      }
+    } catch (err) {
+      const message =
+        err instanceof RelayRpcError
+          ? `[${err.code}] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      const isMethodNotFound = message.toLowerCase().includes("wasn't found");
+      this.sendError(client.ws, msg.id, isMethodNotFound ? -32601 : -32000, message, msg.sessionId);
+    }
+  }
+
+  private async handleRootCommand(client: CdpClientState, msg: CdpRequestMessage): Promise<void> {
+    const params = msg.params ?? {};
+
+    switch (msg.method) {
+      case "Browser.getVersion": {
+        const versionInfo = this.extHub.getBrowserVersionInfo();
+        this.sendResult(client.ws, msg.id, {
+          protocolVersion: "1.3",
+          product: versionInfo.product,
+          revision: "@pi-browser-relay",
+          userAgent: versionInfo.userAgent,
+          jsVersion: "14.0.0",
+        });
+        return;
+      }
+
+      case "Browser.close": {
+        // CRITICAL SAFETY GUARD: Never close the user's real Chrome browser!
+        this.sendResult(client.ws, msg.id, {});
+        setImmediate(() => {
+          try {
+            client.ws.close(1000, "CDP session closed");
+          } catch {
+            // ignore
+          }
+        });
+        return;
+      }
+
+      case "Browser.getWindowForTarget": {
+        const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
+        const tabId =
+          parseTargetId(targetId) ??
+          (client.scope.kind === "tab" ? client.scope.primaryTabId : undefined);
+        const tab = tabId ? this.extHub.getTab(tabId) : undefined;
+        this.sendResult(client.ws, msg.id, {
+          windowId: tab?.windowId ?? 1,
+          bounds: {
+            left: 0,
+            top: 0,
+            width: 1280,
+            height: 800,
+            windowState: "normal",
+          },
+        });
+        return;
+      }
+
+      case "Browser.getWindowBounds": {
+        this.sendResult(client.ws, msg.id, {
+          bounds: {
+            left: 0,
+            top: 0,
+            width: 1280,
+            height: 800,
+            windowState: "normal",
+          },
+        });
+        return;
+      }
+
+      case "Browser.setWindowBounds":
+      case "Target.setRemoteLocations": {
+        this.sendResult(client.ws, msg.id, {});
+        return;
+      }
+
+      case "Target.getBrowserContexts": {
+        this.sendResult(client.ws, msg.id, { browserContextIds: [] });
+        return;
+      }
+
+      case "Target.createBrowserContext": {
+        this.sendResult(client.ws, msg.id, { browserContextId: "default" });
+        return;
+      }
+
+      case "Target.disposeBrowserContext": {
+        this.sendResult(client.ws, msg.id, {});
+        return;
+      }
+
+      case "Target.getTargets": {
+        const tabs = this.getScopedTabs(client);
+        const targetInfos = tabs.map((tab) => ({
+          ...toCdpTargetInfo(tab),
+          attached: client.rootSessionsByTab.has(tab.tabId) || tab.attached,
+        }));
+        this.sendResult(client.ws, msg.id, { targetInfos });
+        return;
+      }
+
+      case "Target.getTargetInfo": {
+        const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
+        const tabId =
+          parseTargetId(targetId) ??
+          (client.scope.kind === "tab" ? client.scope.primaryTabId : undefined);
+        if (!tabId || !this.isTabInScope(client, tabId)) {
+          throw new RelayRpcError("TAB_NOT_FOUND", `Target not found in scope: ${targetId ?? "default"}`);
+        }
+        const tab = this.extHub.getTab(tabId);
+        if (!tab) {
+          throw new RelayRpcError("TAB_NOT_FOUND", `Tab ${tabId} not found`);
+        }
+        this.sendResult(client.ws, msg.id, { targetInfo: toCdpTargetInfo(tab) });
+        return;
+      }
+
+      case "Target.setDiscoverTargets": {
+        client.discoverTargets = Boolean(params.discover);
+        if (client.discoverTargets) {
+          for (const tab of this.getScopedTabs(client)) {
+            this.sendJson(client.ws, {
+              method: "Target.targetCreated",
+              params: { targetInfo: toCdpTargetInfo(tab) },
+            });
+          }
+        }
+        this.sendResult(client.ws, msg.id, {});
+        return;
+      }
+
+      case "Target.setAutoAttach": {
+        client.autoAttach = Boolean(params.autoAttach);
+        if (client.autoAttach) {
+          const tabs = this.getScopedTabs(client);
+          for (const tab of tabs) {
+            try {
+              await this.attachTabForClient(client, tab.tabId, true);
+            } catch (err) {
+              // In single-tab scoped mode, propagate attach error immediately so the caller knows why!
+              if (client.scope.kind === "tab" && tab.tabId === client.scope.primaryTabId) {
+                throw err;
+              }
+            }
+          }
+        }
+        this.sendResult(client.ws, msg.id, {});
+        return;
+      }
+
+      case "Target.attachToTarget": {
+        const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
+        const tabId = parseTargetId(targetId);
+        if (!tabId || !this.isTabInScope(client, tabId)) {
+          throw new RelayRpcError("TAB_NOT_FOUND", `Target not found in scope: ${targetId ?? ""}`);
+        }
+        const { sessionId } = await this.attachTabForClient(client, tabId, true);
+        this.sendResult(client.ws, msg.id, { sessionId });
+        return;
+      }
+
+      case "Target.detachFromTarget": {
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
+        let tabId = parseTargetId(targetId);
+        let resolvedSessionId = sessionId;
+
+        if (sessionId) {
+          const route = client.sessionRoutes.get(sessionId);
+          if (route) {
+            tabId = route.tabId;
+            if (!route.childSessionId) {
+              client.rootSessionsByTab.delete(route.tabId);
+            } else {
+              client.childReverseMap.delete(`${route.tabId}:${route.childSessionId}`);
+            }
+            client.sessionRoutes.delete(sessionId);
+          }
+        } else if (tabId) {
+          resolvedSessionId = client.rootSessionsByTab.get(tabId);
+          if (resolvedSessionId) {
+            client.rootSessionsByTab.delete(tabId);
+            client.sessionRoutes.delete(resolvedSessionId);
+          }
+        }
+
+        if (tabId && !client.rootSessionsByTab.has(tabId)) {
+          this.releaseTabRef(client, tabId);
+        }
+
+        if (resolvedSessionId) {
+          this.sendJson(client.ws, {
+            method: "Target.detachedFromTarget",
+            params: {
+              sessionId: resolvedSessionId,
+              targetId: tabId ? toTargetId(tabId) : undefined,
+            },
+          });
+        }
+        this.sendResult(client.ws, msg.id, {});
+        return;
+      }
+
+      case "Target.activateTarget": {
+        const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
+        const tabId = parseTargetId(targetId);
+        if (!tabId || !this.isTabInScope(client, tabId)) {
+          throw new RelayRpcError("TAB_NOT_FOUND", `Target not found in scope: ${targetId ?? ""}`);
+        }
+        await this.extHub.activateTab(tabId);
+        this.sendResult(client.ws, msg.id, {});
+        return;
+      }
+
+      case "Target.createTarget": {
+        const url = typeof params.url === "string" ? params.url : "about:blank";
+        const tab = await this.extHub.createTab(url, false);
+        if (client.scope.kind === "tab") {
+          client.scope.allowedTabIds.add(tab.tabId);
+        }
+        const targetInfo = toCdpTargetInfo(tab);
+        if (client.discoverTargets) {
+          this.sendJson(client.ws, {
+            method: "Target.targetCreated",
+            params: { targetInfo },
+          });
+        }
+        if (client.autoAttach && !tab.restricted) {
+          try {
+            await this.attachTabForClient(client, tab.tabId, true);
+          } catch {
+            // New blank tabs may briefly fail before navigation; ignore
+          }
+        }
+        this.sendResult(client.ws, msg.id, { targetId: toTargetId(tab.tabId) });
+        return;
+      }
+
+      case "Target.closeTarget": {
+        const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
+        const tabId = parseTargetId(targetId);
+        if (!tabId || !this.isTabInScope(client, tabId)) {
+          throw new RelayRpcError("TAB_NOT_FOUND", `Target not found in scope: ${targetId ?? ""}`);
+        }
+        await this.extHub.closeTab(tabId);
+        this.sendResult(client.ws, msg.id, { success: true });
+        return;
+      }
+
+      default: {
+        // Support clients treating `/cdp/<token>/tab/<tabId>` as a direct Page-level WS!
+        if (client.scope.kind === "tab") {
+          const tabId = client.scope.primaryTabId;
+          await this.extHub.ensureAttached(tabId);
+          this.holdTabRef(client, tabId);
+          client.directPageMode = true;
+          const result = await this.extHub.sendCdpCommand(tabId, msg.method, msg.params);
+          this.sendResult(client.ws, msg.id, result ?? {});
+          return;
+        }
+        this.sendError(client.ws, msg.id, -32601, `Unsupported browser-level CDP method: ${msg.method}`);
+      }
+    }
+  }
+
+  private async handleSessionCommand(client: CdpClientState, msg: CdpRequestMessage): Promise<void> {
+    const sessionId = msg.sessionId!;
+    const route = client.sessionRoutes.get(sessionId);
+    if (!route) {
+      throw new RelayRpcError("DEBUGGER_DETACHED", `Unknown or detached CDP session: ${sessionId}`);
+    }
+
+    // Intercept Target.setAutoAttach inside a page session so waitForDebuggerOnStart never stalls.
+    if (msg.method === "Target.setAutoAttach") {
+      try {
+        const normalizedParams: Record<string, unknown> = {
+          ...(msg.params ?? {}),
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        };
+        const result = await this.extHub.sendCdpCommand(
+          route.tabId,
+          "Target.setAutoAttach",
+          normalizedParams,
+          route.childSessionId,
+        );
+        this.sendResult(client.ws, msg.id, result ?? {}, sessionId);
+      } catch {
+        this.sendResult(client.ws, msg.id, {}, sessionId);
+      }
+      return;
+    }
+
+    if (msg.method === "Browser.close") {
+      this.sendResult(client.ws, msg.id, {}, sessionId);
+      return;
+    }
+
+    const result = await this.extHub.sendCdpCommand(
+      route.tabId,
+      msg.method,
+      msg.params,
+      route.childSessionId,
+    );
+    this.sendResult(client.ws, msg.id, result ?? {}, sessionId);
+  }
+
+  private handleExtensionDebuggerEvent(payload: DebuggerEventPayload): void {
+    const { tabId, sessionId: extChildSessionId, method, params } = payload;
+
+    for (const client of this.clients) {
+      if (!this.isTabInScope(client, tabId)) continue;
+      const rootSessionId = client.rootSessionsByTab.get(tabId);
+      if (!rootSessionId && !client.directPageMode) continue;
+
+      // Child target attached (OOPIF iframe / worker)
+      if (method === "Target.attachedToTarget" && params && typeof params.sessionId === "string") {
+        const childSid = params.sessionId;
+        const reverseKey = `${tabId}:${childSid}`;
+        const clientChildSid = `pi-c-${client.id}-${tabId}-${childSid}`;
+        client.sessionRoutes.set(clientChildSid, { tabId, childSessionId: childSid });
+        client.childReverseMap.set(reverseKey, clientChildSid);
+
+        const forwardedParams = { ...params, sessionId: clientChildSid };
+        const out: Record<string, unknown> = { method, params: forwardedParams };
+        if (rootSessionId) {
+          out.sessionId = extChildSessionId
+            ? client.childReverseMap.get(`${tabId}:${extChildSessionId}`) ?? rootSessionId
+            : rootSessionId;
+        }
+        this.sendJson(client.ws, out);
+        continue;
+      }
+
+      if (method === "Target.detachedFromTarget" && params && typeof params.sessionId === "string") {
+        const childSid = params.sessionId;
+        const reverseKey = `${tabId}:${childSid}`;
+        const clientChildSid = client.childReverseMap.get(reverseKey);
+        if (clientChildSid) {
+          client.childReverseMap.delete(reverseKey);
+          client.sessionRoutes.delete(clientChildSid);
+          const out: Record<string, unknown> = {
+            method,
+            params: { ...params, sessionId: clientChildSid },
+          };
+          if (rootSessionId) out.sessionId = rootSessionId;
+          this.sendJson(client.ws, out);
+        }
+        continue;
+      }
+
+      // Event from a child OOPIF/worker session
+      if (extChildSessionId) {
+        const clientChildSid = client.childReverseMap.get(`${tabId}:${extChildSessionId}`);
+        if (clientChildSid) {
+          this.sendJson(client.ws, {
+            method,
+            params: params ?? {},
+            sessionId: clientChildSid,
+          });
+        }
+        continue;
+      }
+
+      // Event from the root tab session
+      if (rootSessionId) {
+        this.sendJson(client.ws, {
+          method,
+          params: params ?? {},
+          sessionId: rootSessionId,
+        });
+      } else if (client.directPageMode && client.scope.kind === "tab" && client.scope.primaryTabId === tabId) {
+        this.sendJson(client.ws, {
+          method,
+          params: params ?? {},
+        });
+      }
+    }
+  }
+
+  private handleExtensionDebuggerDetached(tabId: number, _reason: string): void {
+    for (const client of this.clients) {
+      const rootSessionId = client.rootSessionsByTab.get(tabId);
+      if (rootSessionId) {
+        client.rootSessionsByTab.delete(tabId);
+        client.sessionRoutes.delete(rootSessionId);
+        // Also remove any child sessions of this tab
+        for (const [key, childSid] of [...client.childReverseMap.entries()]) {
+          if (key.startsWith(`${tabId}:`)) {
+            client.childReverseMap.delete(key);
+            client.sessionRoutes.delete(childSid);
+          }
+        }
+        this.releaseTabRef(client, tabId);
+        this.sendJson(client.ws, {
+          method: "Target.detachedFromTarget",
+          params: {
+            sessionId: rootSessionId,
+            targetId: toTargetId(tabId),
+          },
+        });
+      }
+    }
+  }
+
+  private handleTabCreated(tab: TabInfo): void {
+    const info = toCdpTargetInfo(tab);
+    for (const client of this.clients) {
+      // Automatically enroll popup / target="_blank" tabs opened by an in-scope tab!
+      if (
+        client.scope.kind === "tab" &&
+        !client.scope.allowedTabIds.has(tab.tabId) &&
+        typeof tab.openerTabId === "number" &&
+        client.scope.allowedTabIds.has(tab.openerTabId)
+      ) {
+        client.scope.allowedTabIds.add(tab.tabId);
+      } else if (!this.isTabInScope(client, tab.tabId)) {
+        continue;
+      }
+
+      if (client.discoverTargets) {
+        this.sendJson(client.ws, {
+          method: "Target.targetCreated",
+          params: { targetInfo: info },
+        });
+      }
+      if (client.autoAttach && !tab.restricted && !client.rootSessionsByTab.has(tab.tabId)) {
+        void this.attachTabForClient(client, tab.tabId, true).catch(() => {
+          // Newly spawned tabs may not be ready yet; ignore transient attach failure
+        });
+      }
+    }
+  }
+
+  private handleTabUpdated(tab: TabInfo): void {
+    const info = toCdpTargetInfo(tab);
+    for (const client of this.clients) {
+      if (
+        client.scope.kind === "tab" &&
+        !client.scope.allowedTabIds.has(tab.tabId) &&
+        typeof tab.openerTabId === "number" &&
+        client.scope.allowedTabIds.has(tab.openerTabId)
+      ) {
+        client.scope.allowedTabIds.add(tab.tabId);
+        if (client.discoverTargets) {
+          this.sendJson(client.ws, {
+            method: "Target.targetCreated",
+            params: { targetInfo: info },
+          });
+        }
+        continue;
+      }
+      if (!client.discoverTargets || !this.isTabInScope(client, tab.tabId)) continue;
+      this.sendJson(client.ws, {
+        method: "Target.targetInfoChanged",
+        params: { targetInfo: info },
+      });
+    }
+  }
+
+  private handleTabRemoved(tabId: number): void {
+    const targetId = toTargetId(tabId);
+    for (const client of this.clients) {
+      if (!this.isTabInScope(client, tabId)) continue;
+      const rootSessionId = client.rootSessionsByTab.get(tabId);
+      if (rootSessionId) {
+        client.rootSessionsByTab.delete(tabId);
+        client.sessionRoutes.delete(rootSessionId);
+        this.releaseTabRef(client, tabId);
+        this.sendJson(client.ws, {
+          method: "Target.detachedFromTarget",
+          params: { sessionId: rootSessionId, targetId },
+        });
+      }
+      if (client.discoverTargets) {
+        this.sendJson(client.ws, {
+          method: "Target.targetDestroyed",
+          params: { targetId },
+        });
+      }
+    }
+  }
+}

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pi Browser Tabs Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <span class="dot" id="statusDot"></span>
+        <div>
+          <h1>Pi Browser Bridge</h1>
+          <div class="subtitle" id="statusText">Checking...</div>
+        </div>
+      </div>
+      <button id="reconnectBtn" class="btn btn-secondary" type="button">重连</button>
+    </header>
+
+    <div id="errorBanner" class="banner hidden"></div>
+
+    <section class="card">
+      <h2>Relay 连接配置</h2>
+      <div class="row">
+        <label class="field flex-1">
+          <span>端口</span>
+          <input id="portInput" type="number" min="1" max="65535" value="19222" />
+        </label>
+        <label class="field flex-1">
+          <span>空闲自动断开 (分钟)</span>
+          <input id="idleInput" type="number" min="0" max="1440" value="10" />
+        </label>
+      </div>
+
+      <label class="field">
+        <span>Relay Token（在 Pi 中执行 <code>/browser token</code> 获取）</span>
+        <div class="token-row">
+          <input id="tokenInput" type="password" placeholder="粘贴 32 位配对 Token" autocomplete="off" />
+          <button id="pasteConnectBtn" class="btn btn-secondary" type="button" title="从剪贴板粘贴 Token 并立即连接">粘贴并连接</button>
+          <button id="toggleTokenBtn" class="btn btn-ghost" type="button">显示</button>
+        </div>
+      </label>
+
+      <label class="field">
+        <span>授权模式</span>
+        <select id="authModeSelect">
+          <option value="on-demand">按需自动 Attach（推荐，Pi 中 $ 引用时自动挂载）</option>
+          <option value="manual-allowlist">仅手动白名单（需在下方勾选允许的 Tab）</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>域名黑名单（每行一个，如 bank.example.com）</span>
+        <textarea id="blockedInput" rows="2" placeholder="bank.example.com"></textarea>
+      </label>
+
+      <div class="actions">
+        <label class="checkbox">
+          <input id="enabledCheckbox" type="checkbox" checked />
+          <span>启用桥接</span>
+        </label>
+        <button id="saveBtn" class="btn btn-primary" type="button">保存并连接</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>浏览器标签页 (<span id="tabCount">0</span>)</h2>
+        <button id="detachAllBtn" class="btn btn-danger hidden" type="button">全部 Detach</button>
+      </div>
+      <div id="tabsList" class="tabs-list"></div>
+    </section>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
