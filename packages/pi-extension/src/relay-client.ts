@@ -57,7 +57,7 @@ function resolveRelayCliPath(): string | null {
 }
 
 export class RelayClient {
-  private config: RelayConfigFile;
+  private config: RelayConfigFile | null = null;
   private readonly configPath: string;
   private tabs: TabInfo[] = [];
   private status: RelayStatus | null = null;
@@ -69,11 +69,13 @@ export class RelayClient {
 
   constructor(options?: { configPath?: string; listeners?: RelayClientListeners }) {
     this.configPath = options?.configPath ?? getDefaultRelayConfigPath();
-    this.config = ensureRelayConfig({ configPath: this.configPath });
     this.listeners = options?.listeners ?? {};
   }
 
   getConfig(): RelayConfigFile {
+    if (!this.config) {
+      this.config = ensureRelayConfig({ configPath: this.configPath });
+    }
     return this.config;
   }
 
@@ -94,7 +96,8 @@ export class RelayClient {
   }
 
   getBaseHttpUrl(): string {
-    return `http://${this.config.host}:${this.config.port}`;
+    const config = this.getConfig();
+    return `http://${config.host}:${config.port}`;
   }
 
   getActiveTab(): TabInfo | undefined {
@@ -130,7 +133,8 @@ export class RelayClient {
     const health = await this.checkHealth(600);
     if (!health.ok) return true;
 
-    const authToken = tokenOverride ?? this.config.token;
+    const config = this.getConfig();
+    const authToken = tokenOverride ?? config.token;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1_500);
@@ -145,7 +149,7 @@ export class RelayClient {
       }
     } catch {
       // Fallback: if old relay predates /api/shutdown and we know its PID, terminate it directly.
-      const pid = health.pid ?? this.config.pid;
+      const pid = health.pid ?? config.pid;
       if (typeof pid === "number" && pid > 0 && pid !== process.pid) {
         try {
           process.kill(pid, "SIGTERM");
@@ -222,33 +226,48 @@ export class RelayClient {
     return false;
   }
 
-  async start(): Promise<void> {
+  async start(): Promise<boolean> {
     this.closed = false;
-    await this.ensureRelayRunning({ autoUpgrade: true });
-    await this.refreshTabs().catch(() => {});
+    const reachable = await this.ensureRelayRunning({ autoUpgrade: true });
+    if (this.closed) return false;
+    if (reachable) {
+      await this.refreshTabs().catch(() => {});
+      if (this.closed) return false;
+    }
     this.connectEventStream();
+    return reachable;
   }
 
   async restartRelay(): Promise<boolean> {
+    this.closed = false;
     this.closeEventStreamOnly();
     await this.shutdownRunningRelay();
+    if (this.closed) return false;
     const ok = await this.ensureRelayRunning({ autoUpgrade: false });
+    if (this.closed) return false;
     if (ok) {
       await this.refreshTabs().catch(() => {});
+      if (this.closed) return false;
       this.connectEventStream();
     }
     return ok;
   }
 
   async rotateTokenAndRestart(): Promise<{ config: RelayConfigFile; restarted: boolean }> {
-    const oldToken = this.config.token;
+    const oldToken = this.getConfig().token;
+    this.closed = false;
     this.closeEventStreamOnly();
     await this.shutdownRunningRelay(oldToken);
     this.config = rotateRelayToken(this.configPath);
+    if (this.closed) {
+      return { config: this.config, restarted: false };
+    }
     const restarted = await this.ensureRelayRunning({ autoUpgrade: false });
-    if (restarted) {
+    if (restarted && !this.closed) {
       await this.refreshTabs().catch(() => {});
-      this.connectEventStream();
+      if (!this.closed) {
+        this.connectEventStream();
+      }
     }
     return { config: this.config, restarted };
   }
@@ -279,7 +298,8 @@ export class RelayClient {
       this.reconnectTimer = null;
     }
 
-    const wsUrl = `ws://${this.config.host}:${this.config.port}/api/events?token=${encodeURIComponent(this.config.token)}`;
+    const config = this.getConfig();
+    const wsUrl = `ws://${config.host}:${config.port}/api/events?token=${encodeURIComponent(config.token)}`;
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
@@ -344,10 +364,11 @@ export class RelayClient {
   }
 
   private async apiRequest<T>(method: "GET" | "POST", apiPath: string, body?: unknown): Promise<T> {
+    const config = this.getConfig();
     const res = await fetch(`${this.getBaseHttpUrl()}${apiPath}`, {
       method,
       headers: {
-        Authorization: `Bearer ${this.config.token}`,
+        Authorization: `Bearer ${config.token}`,
         ...(body !== undefined ? { "content-type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -402,5 +423,8 @@ export class RelayClient {
   dispose(): void {
     this.closed = true;
     this.closeEventStreamOnly();
+    this.tabs = [];
+    this.status = null;
+    this.relayReachable = false;
   }
 }

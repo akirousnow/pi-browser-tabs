@@ -27,6 +27,9 @@ function cleanupAgentBrowserSession(tabId: number): void {
 
 export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
   let activeCtx: ExtensionContext | null = null;
+  let enabled = false;
+  let sessionBound = false;
+  let enableInFlight: Promise<boolean> | null = null;
   let agentBrowserCheckCache: { installed: boolean; version?: string; checkedAt: number } | null =
     null;
   const tabMruMap = new Map<number, number>();
@@ -35,6 +38,13 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
   const markTabUsed = (tabId: number): void => {
     tabMruMap.set(tabId, Date.now());
     usedSessionTabIds.add(tabId);
+  };
+
+  const cleanupUsedAgentBrowserSessions = (): void => {
+    for (const tabId of usedSessionTabIds) {
+      cleanupAgentBrowserSession(tabId);
+    }
+    usedSessionTabIds.clear();
   };
 
   const checkAgentBrowser = async (): Promise<{ installed: boolean; version?: string }> => {
@@ -67,7 +77,9 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
   const relayClient = new RelayClient({
     listeners: {
       onStatusChange: (status, reachable) => {
-        statusUi.update(status, reachable);
+        if (enabled) {
+          statusUi.update(status, reachable);
+        }
       },
       onTabRemoved: (tabId) => {
         tabMruMap.delete(tabId);
@@ -76,7 +88,7 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
         }
       },
       onDebuggerDetached: (tabId, reason) => {
-        if (activeCtx?.hasUI && reason !== "canceled_by_user") {
+        if (enabled && activeCtx?.hasUI && reason !== "canceled_by_user") {
           activeCtx.ui.notify(`Chrome Tab #${tabId} 调试连接已断开 (${reason})`, "info");
         }
       },
@@ -84,18 +96,74 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
   });
 
   const uiConfigPath = path.join(path.dirname(relayClient.getConfigPath()), "ui.json");
-  statusUi = createBrowserStatusController(pi, uiConfigPath);
+  statusUi = createBrowserStatusController(pi, uiConfigPath, { enabled: false });
 
-  registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi);
+  const session = {
+    isEnabled: () => enabled,
+    enable: async (ctx: ExtensionContext): Promise<boolean> => {
+      activeCtx = ctx;
+      if (!sessionBound) {
+        statusUi.bindSession(ctx);
+        sessionBound = true;
+      }
+      if (enabled && !enableInFlight) {
+        statusUi.setEnabled(true);
+        statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+        return relayClient.isRelayReachable();
+      }
+      if (enableInFlight) {
+        return enableInFlight;
+      }
+
+      enabled = true;
+      statusUi.setEnabled(true);
+      statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+
+      let run: Promise<boolean> | null = null;
+      run = (async () => {
+        try {
+          const reachable = await relayClient.start();
+          if (!enabled) {
+            return false;
+          }
+          statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+          return reachable;
+        } finally {
+          if (enableInFlight === run) {
+            enableInFlight = null;
+          }
+        }
+      })();
+      enableInFlight = run;
+      return run;
+    },
+    disable: (): void => {
+      enabled = false;
+      enableInFlight = null;
+      cleanupUsedAgentBrowserSessions();
+      relayClient.dispose();
+      statusUi.setEnabled(false);
+      statusUi.update(null, false);
+    },
+  };
+
+  registerBrowserCommand({
+    pi,
+    relayClient,
+    checkAgentBrowser,
+    statusUi,
+    session,
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     activeCtx = ctx;
     statusUi.bindSession(ctx);
-    statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+    sessionBound = true;
 
     if (ctx.hasUI) {
       ctx.ui.addAutocompleteProvider((current) =>
         createBrowserTabAutocompleteProvider(current, {
+          isEnabled: () => enabled,
           getTabs: () => relayClient.getTabs(),
           getActiveTab: () => relayClient.getActiveTab(),
           getAuthMode: () => relayClient.getStatus()?.authMode ?? "on-demand",
@@ -104,15 +172,11 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
         }),
       );
     }
-
-    void relayClient.start().then(() => {
-      statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
-    });
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
     activeCtx = ctx;
-    if (event.messageType !== "user") {
+    if (!enabled || event.messageType !== "user") {
       return;
     }
 
@@ -151,6 +215,9 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
   // Safety net for Option 3B: if LLM dynamically references another tab via `/cdp/.../tab/<id>` in bash/powershell,
   // proactively ensure it is attached in on-demand mode before shell execution.
   pi.on("tool_call", async (event) => {
+    if (!enabled) {
+      return;
+    }
     if (event.toolName !== "bash" && event.toolName !== "powershell") {
       return;
     }
@@ -171,10 +238,10 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
-    for (const tabId of usedSessionTabIds) {
-      cleanupAgentBrowserSession(tabId);
-    }
-    usedSessionTabIds.clear();
+    enabled = false;
+    enableInFlight = null;
+    sessionBound = false;
+    cleanupUsedAgentBrowserSessions();
     statusUi.dispose();
     relayClient.dispose();
     activeCtx = null;

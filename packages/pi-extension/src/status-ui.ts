@@ -96,6 +96,8 @@ export function saveStatusPosition(uiConfigPath: string, position: BrowserStatus
 export interface BrowserStatusController {
   bindSession(ctx: ExtensionContext): void;
   update(status: RelayStatus | null, relayReachable: boolean): void;
+  isEnabled(): boolean;
+  setEnabled(enabled: boolean): void;
   getPosition(): BrowserStatusPosition;
   setPosition(position: BrowserStatusPosition): void;
   isUsingOpenTui(): boolean;
@@ -105,12 +107,15 @@ export interface BrowserStatusController {
 export function createBrowserStatusController(
   pi: ExtensionAPI,
   uiConfigPath: string,
+  options?: { enabled?: boolean },
 ): BrowserStatusController {
   let ctx: ExtensionContext | undefined;
   let openTuiLifecycle: string | undefined;
   let fallbackReady = false;
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let position: BrowserStatusPosition = loadStatusPosition(uiConfigPath);
+  let enabled = options?.enabled ?? true;
+  let hasRendered = false;
   let lastStatus: RelayStatus | null = null;
   let lastReachable = false;
 
@@ -129,10 +134,18 @@ export function createBrowserStatusController(
       });
     }
     targetCtx?.ui.setStatus(FALLBACK_STATUS_KEY, undefined);
+    hasRendered = false;
   };
 
   const publish = () => {
     if (!ctx?.hasUI) return;
+
+    if (!enabled) {
+      if (hasRendered) {
+        clearRendered();
+      }
+      return;
+    }
 
     if (position === "hidden") {
       clearRendered();
@@ -153,6 +166,7 @@ export function createBrowserStatusController(
         order: 20,
         priority: -1,
       });
+      hasRendered = true;
       return;
     }
 
@@ -162,6 +176,7 @@ export function createBrowserStatusController(
     }
 
     ctx.ui.setStatus(FALLBACK_STATUS_KEY, text);
+    hasRendered = true;
   };
 
   // Register listener during extension load per pi-open-tui footer-segments protocol.
@@ -209,6 +224,19 @@ export function createBrowserStatusController(
     update(status: RelayStatus | null, relayReachable: boolean) {
       lastStatus = status;
       lastReachable = relayReachable;
+      publish();
+    },
+
+    isEnabled(): boolean {
+      return enabled;
+    },
+
+    setEnabled(next: boolean) {
+      if (enabled === next) {
+        if (enabled) publish();
+        return;
+      }
+      enabled = next;
       publish();
     },
 

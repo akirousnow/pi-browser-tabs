@@ -29,10 +29,11 @@
   - Tab 关闭或 Pi 会话退出时自动关闭对应 `agent-browser` session（`pi-tab-<tabId>`），防止孤儿进程残留。
 
 ### 高可靠桥接与低干扰终端体验
+- **默认关闭、按需启用**：Pi 启动时默认不开启浏览器桥接（不拉起 Relay、不显示状态指示、不触发 `$` 补全与上下文注入），在当前会话输入 `/browser`（或 `/browser on`）后才开启，随时可通过 `/browser off` 关闭。
 - **MV3 保活与秒级恢复**：结合 `chrome.alarms` 保活、标签页事件驱动重连、指数退避与 `chrome.storage.session` 状态恢复，重连后自动与 `chrome.debugger.getTargets()` 对账；工具栏徽章实时展示 `CFG` / `OFF` / `ON` / 已挂载数。
-- **共享守护进程与热升级**：多 Pi 实例共享同一个本地 Relay，启动时自动拉起；检测到协议版本变更时通过 `POST /api/shutdown` 自动热重启替换旧 Relay。
+- **共享守护进程与热升级**：多 Pi 实例共享同一个本地 Relay，开启时自动拉起；检测到协议版本变更时通过 `POST /api/shutdown` 自动热重启替换旧 Relay。
 - **一键剪贴板配对**：`/browser token` 与 `/browser rotate-token` 跨平台自动复制 Token 到剪贴板，Popup 支持「粘贴并连接」一键提取 Token 与端口完成配对。
-- **零占行 `pi-open-tui` 状态指示**：默认嵌入输入框下边框左侧（不额外占用终端行，自动适配窄屏紧凑模式，非 `pi-open-tui` 环境自动降级为状态栏），可通过 `/browser ui` 自由切换 5 种位置并持久化。
+- **零占行 `pi-open-tui` 状态指示**：开启后默认嵌入输入框下边框左侧（不额外占用终端行，自动适配窄屏紧凑模式，非 `pi-open-tui` 环境自动降级为状态栏），可通过 `/browser ui` 自由切换 5 种位置并持久化。
 
 ## 架构概览
 
@@ -89,14 +90,17 @@ pi -e ./packages/pi-extension
 
 ## 日常使用
 
-- 在 Pi 输入框键入 `$`（如 `$git`、`$3000`、`$142` 或 `$active`），从下拉列表中选择目标 Chrome Tab，自动插入如 `$tab:142(localhost:3000)`。
+- Pi 会话默认**不自动开启**本功能；需要使用时先输入 `/browser` 开启（关闭则输入 `/browser off`）。
+- 开启后，在 Pi 输入框键入 `$`（如 `$git`、`$3000`、`$142` 或 `$active`），从下拉列表中选择目标 Chrome Tab，自动插入如 `$tab:142(localhost:3000)`。
 - 直接发消息即可，支持同一条消息引用多个 Tab，例如：
   `帮我检查 $tab:142(localhost:3000) 页面上的报错，并对照 $tab:156(github.com) 的说明修复`
 - 常用管理命令：
-  - `/browser status`：查看 Relay、Chrome 扩展与 `agent-browser` 状态
-  - `/browser tabs`：交互式选择标签页插入到输入框
+  - `/browser` / `/browser on`：开启当前会话的浏览器标签页桥接与 `$` 补全（已开启时显示当前状态）
+  - `/browser off`：关闭当前会话的浏览器桥接与状态指示
+  - `/browser status`：查看开启状态、Relay、Chrome 扩展与 `agent-browser` 状态
+  - `/browser tabs`：交互式选择标签页插入到输入框（未开启时自动开启）
   - `/browser ui [bottom-left|bottom-right|top-left|top-right|hidden]`：切换状态指示在 `pi-open-tui` 输入框边框中的位置或彻底隐藏（默认嵌入下边框左侧，不额外占行）
-  - `/browser token`：查看配对端口与 Token（自动复制到剪贴板）
+  - `/browser token`：查看配对端口与 Token（自动复制到剪贴板，未开启时自动开启）
   - `/browser attach <tabId>` / `/browser detach [tabId|all]`：手动挂载或释放调试条
   - `/browser rotate-token`：轮换新 Token 并自动热重启 Relay
   - `/browser restart`：手动重启并重新连接本地 Relay

@@ -3967,6 +3967,9 @@ function createBrowserTabAutocompleteProvider(current, source) {
   return {
     triggerCharacters: mergedTriggers,
     async getSuggestions(lines, cursorLine, cursorCol, options) {
+      if (source.isEnabled && !source.isEnabled()) {
+        return current.getSuggestions(lines, cursorLine, cursorCol, options);
+      }
       const currentLine = lines[cursorLine] ?? "";
       const textBeforeCursor = currentLine.slice(0, cursorCol);
       const token = extractDollarCompletionToken(textBeforeCursor, { allowAfterCjk: true });
@@ -3986,7 +3989,7 @@ function createBrowserTabAutocompleteProvider(current, source) {
       };
     },
     applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      if (prefix.startsWith("$") && item.value.startsWith("$tab:")) {
+      if ((!source.isEnabled || source.isEnabled()) && prefix.startsWith("$") && item.value.startsWith("$tab:")) {
         const currentLine = lines[cursorLine] ?? "";
         const beforePrefix = currentLine.slice(0, Math.max(0, cursorCol - prefix.length));
         const afterCursor = currentLine.slice(cursorCol);
@@ -4080,12 +4083,14 @@ function saveStatusPosition(uiConfigPath, position) {
   } catch {
   }
 }
-function createBrowserStatusController(pi, uiConfigPath) {
+function createBrowserStatusController(pi, uiConfigPath, options) {
   let ctx;
   let openTuiLifecycle;
   let fallbackReady = false;
   let fallbackTimer;
   let position = loadStatusPosition(uiConfigPath);
+  let enabled = options?.enabled ?? true;
+  let hasRendered = false;
   let lastStatus = null;
   let lastReachable = false;
   const clearFallbackTimer = () => {
@@ -4102,9 +4107,16 @@ function createBrowserStatusController(pi, uiConfigPath) {
       });
     }
     targetCtx?.ui.setStatus(FALLBACK_STATUS_KEY, void 0);
+    hasRendered = false;
   };
   const publish = () => {
     if (!ctx?.hasUI) return;
+    if (!enabled) {
+      if (hasRendered) {
+        clearRendered();
+      }
+      return;
+    }
     if (position === "hidden") {
       clearRendered();
       return;
@@ -4121,12 +4133,14 @@ function createBrowserStatusController(pi, uiConfigPath) {
         order: 20,
         priority: -1
       });
+      hasRendered = true;
       return;
     }
     if (!fallbackReady) {
       return;
     }
     ctx.ui.setStatus(FALLBACK_STATUS_KEY, text);
+    hasRendered = true;
   };
   pi.events.on("open-tui:footer:state", (data) => {
     if (!ctx || data === null || typeof data !== "object" || !("available" in data)) return;
@@ -4165,6 +4179,17 @@ function createBrowserStatusController(pi, uiConfigPath) {
     update(status, relayReachable) {
       lastStatus = status;
       lastReachable = relayReachable;
+      publish();
+    },
+    isEnabled() {
+      return enabled;
+    },
+    setEnabled(next) {
+      if (enabled === next) {
+        if (enabled) publish();
+        return;
+      }
+      enabled = next;
       publish();
     },
     getPosition() {
@@ -4223,7 +4248,9 @@ function copyToClipboard(text) {
   });
 }
 var SUBCOMMANDS = [
-  { value: "status", label: "status", description: "\u67E5\u770B Relay\u3001Chrome \u6269\u5C55\u4E0E agent-browser \u72B6\u6001" },
+  { value: "on", label: "on", description: "\u5F00\u542F\u5F53\u524D\u4F1A\u8BDD\u7684 Chrome \u6807\u7B7E\u9875\u6865\u63A5\u4E0E $ \u8865\u5168" },
+  { value: "off", label: "off", description: "\u5173\u95ED\u5F53\u524D\u4F1A\u8BDD\u7684 Chrome \u6807\u7B7E\u9875\u6865\u63A5\u4E0E\u72B6\u6001\u6307\u793A" },
+  { value: "status", label: "status", description: "\u67E5\u770B\u5F00\u542F\u72B6\u6001\u3001Relay\u3001Chrome \u6269\u5C55\u4E0E agent-browser \u72B6\u6001" },
   { value: "tabs", label: "tabs", description: "\u5217\u51FA\u5F53\u524D Chrome \u6807\u7B7E\u9875\u5E76\u53EF\u9009\u63D2\u5165\u5230\u8F93\u5165\u6846" },
   { value: "token", label: "token", description: "\u663E\u793A\u914D\u5BF9\u7AEF\u53E3\u4E0E Relay Token\uFF08\u4F9B Chrome \u6269\u5C55\u4F7F\u7528\uFF09" },
   { value: "ui", label: "ui", description: "\u5207\u6362\u72B6\u6001\u663E\u793A\u4F4D\u7F6E\uFF1Abottom-left | bottom-right | top-left | top-right | hidden" },
@@ -4239,9 +4266,35 @@ var UI_POSITION_LABELS = {
   "top-right": "top-right \u2014 \u8F93\u5165\u6846\u4E0A\u8FB9\u6846\u53F3\u4FA7",
   hidden: "hidden \u2014 \u5B8C\u5168\u9690\u85CF\u72B6\u6001\u6307\u793A\uFF08\u4EC5\u901A\u8FC7 /browser status \u67E5\u770B\uFF09"
 };
-function registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi) {
+function registerBrowserCommand({
+  pi,
+  relayClient,
+  checkAgentBrowser,
+  statusUi,
+  session
+}) {
+  const notifyDetailedStatus = async (ctx, header) => {
+    const reachable = await relayClient.ensureRelayRunning();
+    if (reachable) {
+      await relayClient.refreshTabs().catch(() => {
+      });
+    }
+    const status = relayClient.getStatus();
+    statusUi.update(status, reachable);
+    const cfg = relayClient.getConfig();
+    const ab = await checkAgentBrowser();
+    const lines = [
+      ...header ? [header] : [],
+      `Relay:          ${reachable ? `\u5728\u7EBF (${cfg.host}:${cfg.port}, pid=${status?.pid ?? "?"})` : `\u79BB\u7EBF (${cfg.host}:${cfg.port})`}`,
+      `Chrome \u6269\u5C55:    ${status?.extensionConnected ? `\u5DF2\u8FDE\u63A5 (${status.extensionId ?? "unknown"})` : "\u672A\u8FDE\u63A5\uFF08\u6267\u884C /browser token \u67E5\u770B\u914D\u5BF9\u7801\uFF09"}`,
+      `\u6388\u6743\u6A21\u5F0F:       ${status?.authMode ?? "unknown"} (\u7A7A\u95F2\u81EA\u52A8\u91CA\u653E: ${status?.idleDetachMinutes ?? 10} \u5206\u949F)`,
+      `\u6807\u7B7E\u9875\u7EDF\u8BA1:     \u5171 ${status?.tabCount ?? 0} \u4E2A\uFF0C\u5DF2\u6302\u8F7D ${status?.attachedTabIds.length ?? 0} \u4E2A${status?.attachedTabIds.length ? ` [${status.attachedTabIds.join(", ")}]` : ""}`,
+      `agent-browser:  ${ab.installed ? `\u5DF2\u5B89\u88C5 (${ab.version ?? "ok"})` : "\u672A\u68C0\u6D4B\u5230\uFF08\u8BF7\u8FD0\u884C npm i -g agent-browser\uFF09"}`
+    ];
+    ctx.ui.notify(lines.join("\n"), status?.extensionConnected ? "info" : "warning");
+  };
   pi.registerCommand("browser", {
-    description: "\u7BA1\u7406 Chrome \u6269\u5C55\u6865\u63A5\u3001Tab \u6302\u8F7D\u72B6\u6001\u3001\u72B6\u6001\u680F\u4F4D\u7F6E\u4E0E\u914D\u5BF9 Token",
+    description: "\u5F00\u542F\u6216\u7BA1\u7406 Chrome \u6269\u5C55\u6865\u63A5\u3001Tab \u6302\u8F7D\u72B6\u6001\u3001\u72B6\u6001\u680F\u4F4D\u7F6E\u4E0E\u914D\u5BF9 Token",
     getArgumentCompletions(argumentPrefix) {
       const trimmed = argumentPrefix.trimStart();
       if (trimmed.toLowerCase().startsWith("ui ")) {
@@ -4260,9 +4313,35 @@ function registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi) {
     },
     async handler(rawArgs, ctx) {
       const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
-      const sub = (parts[0] ?? "status").toLowerCase();
+      const rawSub = parts[0]?.toLowerCase();
       const arg = parts[1];
-      if (sub === "ui") {
+      if (!rawSub || rawSub === "on") {
+        const wasEnabled = session.isEnabled();
+        if (!wasEnabled) {
+          await session.enable(ctx);
+        }
+        const header = wasEnabled ? "Browser Tabs \u5F53\u524D\u5DF2\u5F00\u542F\uFF08\u8F93\u5165 /browser off \u53EF\u5173\u95ED\uFF09" : "Browser Tabs \u5DF2\u5F00\u542F\uFF08\u8F93\u5165 /browser off \u53EF\u5173\u95ED\uFF09";
+        await notifyDetailedStatus(ctx, header);
+        return;
+      }
+      if (rawSub === "off") {
+        if (!session.isEnabled()) {
+          ctx.ui.notify("Browser Tabs \u5F53\u524D\u5DF2\u5904\u4E8E\u5173\u95ED\u72B6\u6001\uFF08\u8F93\u5165 /browser \u53EF\u5F00\u542F\uFF09\u3002", "info");
+          return;
+        }
+        session.disable();
+        ctx.ui.notify("Browser Tabs \u5DF2\u5173\u95ED\uFF08\u8F93\u5165 /browser \u53EF\u91CD\u65B0\u5F00\u542F\uFF09\u3002", "info");
+        return;
+      }
+      if (rawSub === "status") {
+        if (!session.isEnabled()) {
+          ctx.ui.notify("Browser Tabs: \u672A\u5F00\u542F\uFF08\u9ED8\u8BA4\u5173\u95ED\uFF0C\u8F93\u5165 /browser \u6216 /browser on \u5F00\u542F\uFF09", "info");
+          return;
+        }
+        await notifyDetailedStatus(ctx, "Browser Tabs: \u5DF2\u5F00\u542F\uFF08\u8F93\u5165 /browser off \u53EF\u5173\u95ED\uFF09");
+        return;
+      }
+      if (rawSub === "ui") {
         let nextPos;
         if (arg && VALID_STATUS_POSITIONS.includes(arg)) {
           nextPos = arg;
@@ -4287,11 +4366,17 @@ function registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi) {
         }
         if (nextPos) {
           statusUi.setPosition(nextPos);
-          ctx.ui.notify(`Browser \u72B6\u6001\u680F\u4F4D\u7F6E\u5DF2\u5207\u6362\u4E3A\uFF1A${nextPos}`, "info");
+          ctx.ui.notify(
+            `Browser \u72B6\u6001\u680F\u4F4D\u7F6E\u5DF2\u5207\u6362\u4E3A\uFF1A${nextPos}${session.isEnabled() ? "" : "\uFF08\u5F53\u524D\u672A\u5F00\u542F\uFF0C\u8F93\u5165 /browser \u5F00\u542F\u540E\u751F\u6548\uFF09"}`,
+            "info"
+          );
         }
         return;
       }
-      if (sub === "token") {
+      if (rawSub === "token") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
+        }
         const cfg = relayClient.getConfig();
         const copied = await copyToClipboard(cfg.token);
         ctx.ui.notify(
@@ -4305,8 +4390,12 @@ function registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi) {
         );
         return;
       }
-      if (sub === "rotate-token") {
+      if (rawSub === "rotate-token") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
+        }
         const { config: next, restarted } = await relayClient.rotateTokenAndRestart();
+        statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
         const copied = await copyToClipboard(next.token);
         ctx.ui.notify(
           [
@@ -4318,34 +4407,22 @@ function registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi) {
         );
         return;
       }
-      if (sub === "restart") {
+      if (rawSub === "restart") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
+        }
         const ok = await relayClient.restartRelay();
+        statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
         ctx.ui.notify(
           ok ? `\u672C\u5730 Relay \u5DF2\u91CD\u542F\u5E76\u8FDE\u63A5 (${relayClient.getBaseHttpUrl()})` : "\u65E0\u6CD5\u91CD\u542F\u6216\u8FDE\u63A5\u672C\u5730 Relay\uFF0C\u8BF7\u68C0\u67E5\u7AEF\u53E3\u5360\u7528",
           ok ? "info" : "error"
         );
         return;
       }
-      if (sub === "status") {
-        const reachable = await relayClient.ensureRelayRunning();
-        if (reachable) {
-          await relayClient.refreshTabs().catch(() => {
-          });
+      if (rawSub === "tabs") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
         }
-        const status = relayClient.getStatus();
-        const cfg = relayClient.getConfig();
-        const ab = await checkAgentBrowser();
-        const lines = [
-          `Relay:          ${reachable ? `\u5728\u7EBF (${cfg.host}:${cfg.port}, pid=${status?.pid ?? "?"})` : `\u79BB\u7EBF (${cfg.host}:${cfg.port})`}`,
-          `Chrome \u6269\u5C55:    ${status?.extensionConnected ? `\u5DF2\u8FDE\u63A5 (${status.extensionId ?? "unknown"})` : "\u672A\u8FDE\u63A5\uFF08\u6267\u884C /browser token \u67E5\u770B\u914D\u5BF9\u7801\uFF09"}`,
-          `\u6388\u6743\u6A21\u5F0F:       ${status?.authMode ?? "unknown"} (\u7A7A\u95F2\u81EA\u52A8\u91CA\u653E: ${status?.idleDetachMinutes ?? 10} \u5206\u949F)`,
-          `\u6807\u7B7E\u9875\u7EDF\u8BA1:     \u5171 ${status?.tabCount ?? 0} \u4E2A\uFF0C\u5DF2\u6302\u8F7D ${status?.attachedTabIds.length ?? 0} \u4E2A${status?.attachedTabIds.length ? ` [${status.attachedTabIds.join(", ")}]` : ""}`,
-          `agent-browser:  ${ab.installed ? `\u5DF2\u5B89\u88C5 (${ab.version ?? "ok"})` : "\u672A\u68C0\u6D4B\u5230\uFF08\u8BF7\u8FD0\u884C npm i -g agent-browser\uFF09"}`
-        ];
-        ctx.ui.notify(lines.join("\n"), status?.extensionConnected ? "info" : "warning");
-        return;
-      }
-      if (sub === "tabs") {
         const reachable = await relayClient.ensureRelayRunning();
         if (!reachable) {
           ctx.ui.notify("\u672C\u5730 Relay \u672A\u8FD0\u884C\u3002", "error");
@@ -4384,11 +4461,14 @@ function registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi) {
         ctx.ui.notify(summary, "info");
         return;
       }
-      if (sub === "attach") {
+      if (rawSub === "attach") {
         const tabId = arg ? Number.parseInt(arg, 10) : NaN;
         if (!Number.isFinite(tabId) || tabId <= 0) {
           ctx.ui.notify("\u7528\u6CD5\uFF1A/browser attach <tabId>", "warning");
           return;
+        }
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
         }
         const res = await relayClient.attachTab(tabId);
         if (res.ok) {
@@ -4399,7 +4479,11 @@ CDP: ${res.cdpUrl}`, "info");
         }
         return;
       }
-      if (sub === "detach") {
+      if (rawSub === "detach") {
+        if (!session.isEnabled()) {
+          ctx.ui.notify("Browser Tabs \u5F53\u524D\u672A\u5F00\u542F\uFF0C\u8F93\u5165 /browser \u5F00\u542F\u540E\u53EF\u7BA1\u7406\u6807\u7B7E\u9875\u6302\u8F7D\u3002", "warning");
+          return;
+        }
         if (!arg || arg === "all") {
           const detached = await relayClient.detachAll();
           ctx.ui.notify(
@@ -4417,7 +4501,10 @@ CDP: ${res.cdpUrl}`, "info");
         ctx.ui.notify(ok ? `\u5DF2\u91CA\u653E Tab #${tabId} \u7684\u8C03\u8BD5\u6302\u8F7D` : `Tab #${tabId} \u672A\u5904\u4E8E\u6302\u8F7D\u72B6\u6001`, "info");
         return;
       }
-      ctx.ui.notify("\u672A\u77E5\u5B50\u547D\u4EE4\u3002\u53EF\u7528\uFF1Astatus | tabs | token | ui | attach | detach | rotate-token | restart", "warning");
+      ctx.ui.notify(
+        "\u672A\u77E5\u5B50\u547D\u4EE4\u3002\u53EF\u7528\uFF1Aon | off | status | tabs | token | ui | attach | detach | rotate-token | restart",
+        "warning"
+      );
     }
   });
 }
@@ -4673,7 +4760,7 @@ function resolveRelayCliPath() {
   return null;
 }
 var RelayClient = class {
-  config;
+  config = null;
   configPath;
   tabs = [];
   status = null;
@@ -4684,10 +4771,12 @@ var RelayClient = class {
   listeners;
   constructor(options) {
     this.configPath = options?.configPath ?? getDefaultRelayConfigPath();
-    this.config = ensureRelayConfig({ configPath: this.configPath });
     this.listeners = options?.listeners ?? {};
   }
   getConfig() {
+    if (!this.config) {
+      this.config = ensureRelayConfig({ configPath: this.configPath });
+    }
     return this.config;
   }
   getConfigPath() {
@@ -4703,7 +4792,8 @@ var RelayClient = class {
     return this.relayReachable;
   }
   getBaseHttpUrl() {
-    return `http://${this.config.host}:${this.config.port}`;
+    const config = this.getConfig();
+    return `http://${config.host}:${config.port}`;
   }
   getActiveTab() {
     const active = this.tabs.filter((t) => t.active && !t.restricted);
@@ -4735,7 +4825,8 @@ var RelayClient = class {
   async shutdownRunningRelay(tokenOverride) {
     const health = await this.checkHealth(600);
     if (!health.ok) return true;
-    const authToken = tokenOverride ?? this.config.token;
+    const config = this.getConfig();
+    const authToken = tokenOverride ?? config.token;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1500);
@@ -4749,7 +4840,7 @@ var RelayClient = class {
         clearTimeout(timer);
       }
     } catch {
-      const pid = health.pid ?? this.config.pid;
+      const pid = health.pid ?? config.pid;
       if (typeof pid === "number" && pid > 0 && pid !== process.pid) {
         try {
           process.kill(pid, "SIGTERM");
@@ -4813,32 +4904,47 @@ var RelayClient = class {
   }
   async start() {
     this.closed = false;
-    await this.ensureRelayRunning({ autoUpgrade: true });
-    await this.refreshTabs().catch(() => {
-    });
+    const reachable = await this.ensureRelayRunning({ autoUpgrade: true });
+    if (this.closed) return false;
+    if (reachable) {
+      await this.refreshTabs().catch(() => {
+      });
+      if (this.closed) return false;
+    }
     this.connectEventStream();
+    return reachable;
   }
   async restartRelay() {
+    this.closed = false;
     this.closeEventStreamOnly();
     await this.shutdownRunningRelay();
+    if (this.closed) return false;
     const ok = await this.ensureRelayRunning({ autoUpgrade: false });
+    if (this.closed) return false;
     if (ok) {
       await this.refreshTabs().catch(() => {
       });
+      if (this.closed) return false;
       this.connectEventStream();
     }
     return ok;
   }
   async rotateTokenAndRestart() {
-    const oldToken = this.config.token;
+    const oldToken = this.getConfig().token;
+    this.closed = false;
     this.closeEventStreamOnly();
     await this.shutdownRunningRelay(oldToken);
     this.config = rotateRelayToken(this.configPath);
+    if (this.closed) {
+      return { config: this.config, restarted: false };
+    }
     const restarted = await this.ensureRelayRunning({ autoUpgrade: false });
-    if (restarted) {
+    if (restarted && !this.closed) {
       await this.refreshTabs().catch(() => {
       });
-      this.connectEventStream();
+      if (!this.closed) {
+        this.connectEventStream();
+      }
     }
     return { config: this.config, restarted };
   }
@@ -4865,7 +4971,8 @@ var RelayClient = class {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    const wsUrl = `ws://${this.config.host}:${this.config.port}/api/events?token=${encodeURIComponent(this.config.token)}`;
+    const config = this.getConfig();
+    const wsUrl = `ws://${config.host}:${config.port}/api/events?token=${encodeURIComponent(config.token)}`;
     const ws = new wrapper_default(wsUrl);
     this.ws = ws;
     ws.on("open", () => {
@@ -4922,10 +5029,11 @@ var RelayClient = class {
     this.reconnectTimer.unref();
   }
   async apiRequest(method, apiPath, body) {
+    const config = this.getConfig();
     const res = await fetch(`${this.getBaseHttpUrl()}${apiPath}`, {
       method,
       headers: {
-        Authorization: `Bearer ${this.config.token}`,
+        Authorization: `Bearer ${config.token}`,
         ...body !== void 0 ? { "content-type": "application/json" } : {}
       },
       body: body !== void 0 ? JSON.stringify(body) : void 0
@@ -4974,6 +5082,9 @@ var RelayClient = class {
   dispose() {
     this.closed = true;
     this.closeEventStreamOnly();
+    this.tabs = [];
+    this.status = null;
+    this.relayReachable = false;
   }
 };
 
@@ -4994,12 +5105,21 @@ function cleanupAgentBrowserSession(tabId) {
 }
 function piBrowserTabsExtension(pi) {
   let activeCtx = null;
+  let enabled = false;
+  let sessionBound = false;
+  let enableInFlight = null;
   let agentBrowserCheckCache = null;
   const tabMruMap = /* @__PURE__ */ new Map();
   const usedSessionTabIds = /* @__PURE__ */ new Set();
   const markTabUsed = (tabId) => {
     tabMruMap.set(tabId, Date.now());
     usedSessionTabIds.add(tabId);
+  };
+  const cleanupUsedAgentBrowserSessions = () => {
+    for (const tabId of usedSessionTabIds) {
+      cleanupAgentBrowserSession(tabId);
+    }
+    usedSessionTabIds.clear();
   };
   const checkAgentBrowser = async () => {
     if (agentBrowserCheckCache && (agentBrowserCheckCache.installed || Date.now() - agentBrowserCheckCache.checkedAt < AGENT_BROWSER_NEG_CACHE_MS)) {
@@ -5024,7 +5144,9 @@ function piBrowserTabsExtension(pi) {
   const relayClient = new RelayClient({
     listeners: {
       onStatusChange: (status, reachable) => {
-        statusUi.update(status, reachable);
+        if (enabled) {
+          statusUi.update(status, reachable);
+        }
       },
       onTabRemoved: (tabId) => {
         tabMruMap.delete(tabId);
@@ -5033,22 +5155,75 @@ function piBrowserTabsExtension(pi) {
         }
       },
       onDebuggerDetached: (tabId, reason) => {
-        if (activeCtx?.hasUI && reason !== "canceled_by_user") {
+        if (enabled && activeCtx?.hasUI && reason !== "canceled_by_user") {
           activeCtx.ui.notify(`Chrome Tab #${tabId} \u8C03\u8BD5\u8FDE\u63A5\u5DF2\u65AD\u5F00 (${reason})`, "info");
         }
       }
     }
   });
   const uiConfigPath = path4.join(path4.dirname(relayClient.getConfigPath()), "ui.json");
-  statusUi = createBrowserStatusController(pi, uiConfigPath);
-  registerBrowserCommand(pi, relayClient, checkAgentBrowser, statusUi);
+  statusUi = createBrowserStatusController(pi, uiConfigPath, { enabled: false });
+  const session = {
+    isEnabled: () => enabled,
+    enable: async (ctx) => {
+      activeCtx = ctx;
+      if (!sessionBound) {
+        statusUi.bindSession(ctx);
+        sessionBound = true;
+      }
+      if (enabled && !enableInFlight) {
+        statusUi.setEnabled(true);
+        statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+        return relayClient.isRelayReachable();
+      }
+      if (enableInFlight) {
+        return enableInFlight;
+      }
+      enabled = true;
+      statusUi.setEnabled(true);
+      statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+      let run = null;
+      run = (async () => {
+        try {
+          const reachable = await relayClient.start();
+          if (!enabled) {
+            return false;
+          }
+          statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+          return reachable;
+        } finally {
+          if (enableInFlight === run) {
+            enableInFlight = null;
+          }
+        }
+      })();
+      enableInFlight = run;
+      return run;
+    },
+    disable: () => {
+      enabled = false;
+      enableInFlight = null;
+      cleanupUsedAgentBrowserSessions();
+      relayClient.dispose();
+      statusUi.setEnabled(false);
+      statusUi.update(null, false);
+    }
+  };
+  registerBrowserCommand({
+    pi,
+    relayClient,
+    checkAgentBrowser,
+    statusUi,
+    session
+  });
   pi.on("session_start", async (_event, ctx) => {
     activeCtx = ctx;
     statusUi.bindSession(ctx);
-    statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
+    sessionBound = true;
     if (ctx.hasUI) {
       ctx.ui.addAutocompleteProvider(
         (current) => createBrowserTabAutocompleteProvider(current, {
+          isEnabled: () => enabled,
           getTabs: () => relayClient.getTabs(),
           getActiveTab: () => relayClient.getActiveTab(),
           getAuthMode: () => relayClient.getStatus()?.authMode ?? "on-demand",
@@ -5057,13 +5232,10 @@ function piBrowserTabsExtension(pi) {
         })
       );
     }
-    void relayClient.start().then(() => {
-      statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
-    });
   });
   pi.on("before_agent_start", async (event, ctx) => {
     activeCtx = ctx;
-    if (event.messageType !== "user") {
+    if (!enabled || event.messageType !== "user") {
       return;
     }
     const ab = await checkAgentBrowser();
@@ -5096,6 +5268,9 @@ ${result.warnings.join("\n")}`, "warning");
     };
   });
   pi.on("tool_call", async (event) => {
+    if (!enabled) {
+      return;
+    }
     if (event.toolName !== "bash" && event.toolName !== "powershell") {
       return;
     }
@@ -5115,10 +5290,10 @@ ${result.warnings.join("\n")}`, "warning");
     }
   });
   pi.on("session_shutdown", async () => {
-    for (const tabId of usedSessionTabIds) {
-      cleanupAgentBrowserSession(tabId);
-    }
-    usedSessionTabIds.clear();
+    enabled = false;
+    enableInFlight = null;
+    sessionBound = false;
+    cleanupUsedAgentBrowserSessions();
     statusUi.dispose();
     relayClient.dispose();
     activeCtx = null;

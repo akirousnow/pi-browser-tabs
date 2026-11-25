@@ -92,4 +92,47 @@ describe("createBrowserStatusController", () => {
 
     ctrl.dispose();
   });
+
+  it("stays silent when initialized disabled and toggles rendering via setEnabled", () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-browser-ui-"));
+    const uiConfigPath = path.join(tmpDir, "ui.json");
+    const events = createMockEventBus();
+    const emittedSets: unknown[] = [];
+    const emittedRemovals: unknown[] = [];
+
+    events.on("open-tui:footer:query", () => {
+      events.emit("open-tui:footer:state", { available: true, lifecycle: "lc-2" });
+    });
+    events.on("open-tui:footer:set", (payload) => emittedSets.push(payload));
+    events.on("open-tui:footer:remove", (payload) => emittedRemovals.push(payload));
+
+    const setStatus = vi.fn();
+    const pi = { events } as unknown as ExtensionAPI;
+    const ctx = {
+      hasUI: true,
+      mode: "tui",
+      ui: { setStatus },
+    } as unknown as ExtensionContext;
+
+    const ctrl = createBrowserStatusController(pi, uiConfigPath, { enabled: false });
+    ctrl.bindSession(ctx);
+    ctrl.update(null, false);
+
+    expect(ctrl.isEnabled()).toBe(false);
+    expect(emittedSets).toHaveLength(0);
+    expect(emittedRemovals).toHaveLength(0);
+    expect(setStatus).not.toHaveBeenCalled();
+
+    // Enabling publishes immediately using discovered pi-open-tui lifecycle
+    ctrl.setEnabled(true);
+    expect(ctrl.isEnabled()).toBe(true);
+    expect(emittedSets).toHaveLength(1);
+
+    // Disabling removes the rendered segment cleanly
+    ctrl.setEnabled(false);
+    expect(ctrl.isEnabled()).toBe(false);
+    expect(emittedRemovals.at(-1)).toEqual({ key: "pi-browser-tabs:status", lifecycle: "lc-2" });
+
+    ctrl.dispose();
+  });
 });

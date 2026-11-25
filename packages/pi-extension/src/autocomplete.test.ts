@@ -141,4 +141,27 @@ describe("createBrowserTabAutocompleteProvider", () => {
       "$tab:156(github.com)",
     ]);
   });
+
+  it("stays silent while disabled and activates once enabled", async () => {
+    let enabled = false;
+    const provider = createBrowserTabAutocompleteProvider(baseProvider, {
+      isEnabled: () => enabled,
+      getTabs: () => mockTabs,
+      getActiveTab: () => mockTabs[0],
+      getAuthMode: () => "on-demand",
+    });
+
+    const signal = new AbortController().signal;
+    const disabledRes = await provider.getSuggestions(["查看 $"], 0, 4, { signal });
+    expect(disabledRes).toBeNull();
+
+    enabled = true;
+    const enabledRes = await provider.getSuggestions(["查看 $"], 0, 4, { signal });
+    expect(enabledRes).not.toBeNull();
+    expect(enabledRes!.items.map((i) => i.value)).toEqual([
+      "$tab:active",
+      "$tab:156(github.com)",
+      "$tab:142(localhost:3000)",
+    ]);
+  });
 });

@@ -15,6 +15,7 @@ import {
 const MAX_SUGGESTIONS = 20;
 
 export interface TabCompletionSource {
+  isEnabled?(): boolean;
   getTabs(): TabInfo[];
   getActiveTab(): TabInfo | undefined;
   getAuthMode(): AuthMode;
@@ -142,6 +143,10 @@ export function createBrowserTabAutocompleteProvider(
     triggerCharacters: mergedTriggers,
 
     async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
+      if (source.isEnabled && !source.isEnabled()) {
+        return current.getSuggestions(lines, cursorLine, cursorCol, options);
+      }
+
       const currentLine = lines[cursorLine] ?? "";
       const textBeforeCursor = currentLine.slice(0, cursorCol);
       const token = extractDollarCompletionToken(textBeforeCursor, { allowAfterCjk: true });
@@ -166,7 +171,11 @@ export function createBrowserTabAutocompleteProvider(
     },
 
     applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      if (prefix.startsWith("$") && item.value.startsWith("$tab:")) {
+      if (
+        (!source.isEnabled || source.isEnabled()) &&
+        prefix.startsWith("$") &&
+        item.value.startsWith("$tab:")
+      ) {
         const currentLine = lines[cursorLine] ?? "";
         const beforePrefix = currentLine.slice(0, Math.max(0, cursorCol - prefix.length));
         const afterCursor = currentLine.slice(cursorCol);

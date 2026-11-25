@@ -1,6 +1,10 @@
 import { spawn } from "node:child_process";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { formatTabToken } from "@pi-browser-tabs/protocol";
 import type { RelayClient } from "./relay-client.js";
 import {
@@ -8,6 +12,20 @@ import {
   type BrowserStatusController,
   type BrowserStatusPosition,
 } from "./status-ui.js";
+
+export interface BrowserSessionController {
+  isEnabled(): boolean;
+  enable(ctx: ExtensionContext): Promise<boolean>;
+  disable(): void;
+}
+
+export interface RegisterBrowserCommandOptions {
+  pi: ExtensionAPI;
+  relayClient: RelayClient;
+  checkAgentBrowser: () => Promise<{ installed: boolean; version?: string }>;
+  statusUi: BrowserStatusController;
+  session: BrowserSessionController;
+}
 
 function copyToClipboard(text: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -48,7 +66,9 @@ function copyToClipboard(text: string): Promise<boolean> {
 }
 
 const SUBCOMMANDS: AutocompleteItem[] = [
-  { value: "status", label: "status", description: "查看 Relay、Chrome 扩展与 agent-browser 状态" },
+  { value: "on", label: "on", description: "开启当前会话的 Chrome 标签页桥接与 $ 补全" },
+  { value: "off", label: "off", description: "关闭当前会话的 Chrome 标签页桥接与状态指示" },
+  { value: "status", label: "status", description: "查看开启状态、Relay、Chrome 扩展与 agent-browser 状态" },
   { value: "tabs", label: "tabs", description: "列出当前 Chrome 标签页并可选插入到输入框" },
   { value: "token", label: "token", description: "显示配对端口与 Relay Token（供 Chrome 扩展使用）" },
   { value: "ui", label: "ui", description: "切换状态显示位置：bottom-left | bottom-right | top-left | top-right | hidden" },
@@ -66,14 +86,38 @@ const UI_POSITION_LABELS: Record<BrowserStatusPosition, string> = {
   hidden: "hidden — 完全隐藏状态指示（仅通过 /browser status 查看）",
 };
 
-export function registerBrowserCommand(
-  pi: ExtensionAPI,
-  relayClient: RelayClient,
-  checkAgentBrowser: () => Promise<{ installed: boolean; version?: string }>,
-  statusUi: BrowserStatusController,
-): void {
+export function registerBrowserCommand({
+  pi,
+  relayClient,
+  checkAgentBrowser,
+  statusUi,
+  session,
+}: RegisterBrowserCommandOptions): void {
+  const notifyDetailedStatus = async (
+    ctx: ExtensionCommandContext,
+    header?: string,
+  ): Promise<void> => {
+    const reachable = await relayClient.ensureRelayRunning();
+    if (reachable) {
+      await relayClient.refreshTabs().catch(() => {});
+    }
+    const status = relayClient.getStatus();
+    statusUi.update(status, reachable);
+    const cfg = relayClient.getConfig();
+    const ab = await checkAgentBrowser();
+    const lines = [
+      ...(header ? [header] : []),
+      `Relay:          ${reachable ? `在线 (${cfg.host}:${cfg.port}, pid=${status?.pid ?? "?"})` : `离线 (${cfg.host}:${cfg.port})`}`,
+      `Chrome 扩展:    ${status?.extensionConnected ? `已连接 (${status.extensionId ?? "unknown"})` : "未连接（执行 /browser token 查看配对码）"}`,
+      `授权模式:       ${status?.authMode ?? "unknown"} (空闲自动释放: ${status?.idleDetachMinutes ?? 10} 分钟)`,
+      `标签页统计:     共 ${status?.tabCount ?? 0} 个，已挂载 ${status?.attachedTabIds.length ?? 0} 个${status?.attachedTabIds.length ? ` [${status.attachedTabIds.join(", ")}]` : ""}`,
+      `agent-browser:  ${ab.installed ? `已安装 (${ab.version ?? "ok"})` : "未检测到（请运行 npm i -g agent-browser）"}`,
+    ];
+    ctx.ui.notify(lines.join("\n"), status?.extensionConnected ? "info" : "warning");
+  };
+
   pi.registerCommand("browser", {
-    description: "管理 Chrome 扩展桥接、Tab 挂载状态、状态栏位置与配对 Token",
+    description: "开启或管理 Chrome 扩展桥接、Tab 挂载状态、状态栏位置与配对 Token",
     getArgumentCompletions(argumentPrefix) {
       const trimmed = argumentPrefix.trimStart();
       if (trimmed.toLowerCase().startsWith("ui ")) {
@@ -92,10 +136,42 @@ export function registerBrowserCommand(
     },
     async handler(rawArgs: string, ctx: ExtensionCommandContext) {
       const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
-      const sub = (parts[0] ?? "status").toLowerCase();
+      const rawSub = parts[0]?.toLowerCase();
       const arg = parts[1];
 
-      if (sub === "ui") {
+      // Bare `/browser` enables the extension when off, or displays current status when already on.
+      if (!rawSub || rawSub === "on") {
+        const wasEnabled = session.isEnabled();
+        if (!wasEnabled) {
+          await session.enable(ctx);
+        }
+        const header = wasEnabled
+          ? "Browser Tabs 当前已开启（输入 /browser off 可关闭）"
+          : "Browser Tabs 已开启（输入 /browser off 可关闭）";
+        await notifyDetailedStatus(ctx, header);
+        return;
+      }
+
+      if (rawSub === "off") {
+        if (!session.isEnabled()) {
+          ctx.ui.notify("Browser Tabs 当前已处于关闭状态（输入 /browser 可开启）。", "info");
+          return;
+        }
+        session.disable();
+        ctx.ui.notify("Browser Tabs 已关闭（输入 /browser 可重新开启）。", "info");
+        return;
+      }
+
+      if (rawSub === "status") {
+        if (!session.isEnabled()) {
+          ctx.ui.notify("Browser Tabs: 未开启（默认关闭，输入 /browser 或 /browser on 开启）", "info");
+          return;
+        }
+        await notifyDetailedStatus(ctx, "Browser Tabs: 已开启（输入 /browser off 可关闭）");
+        return;
+      }
+
+      if (rawSub === "ui") {
         let nextPos: BrowserStatusPosition | undefined;
         if (arg && (VALID_STATUS_POSITIONS as readonly string[]).includes(arg)) {
           nextPos = arg as BrowserStatusPosition;
@@ -119,12 +195,18 @@ export function registerBrowserCommand(
         }
         if (nextPos) {
           statusUi.setPosition(nextPos);
-          ctx.ui.notify(`Browser 状态栏位置已切换为：${nextPos}`, "info");
+          ctx.ui.notify(
+            `Browser 状态栏位置已切换为：${nextPos}${session.isEnabled() ? "" : "（当前未开启，输入 /browser 开启后生效）"}`,
+            "info",
+          );
         }
         return;
       }
 
-      if (sub === "token") {
+      if (rawSub === "token") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
+        }
         const cfg = relayClient.getConfig();
         const copied = await copyToClipboard(cfg.token);
         ctx.ui.notify(
@@ -139,8 +221,12 @@ export function registerBrowserCommand(
         return;
       }
 
-      if (sub === "rotate-token") {
+      if (rawSub === "rotate-token") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
+        }
         const { config: next, restarted } = await relayClient.rotateTokenAndRestart();
+        statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
         const copied = await copyToClipboard(next.token);
         ctx.ui.notify(
           [
@@ -153,8 +239,12 @@ export function registerBrowserCommand(
         return;
       }
 
-      if (sub === "restart") {
+      if (rawSub === "restart") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
+        }
         const ok = await relayClient.restartRelay();
+        statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
         ctx.ui.notify(
           ok
             ? `本地 Relay 已重启并连接 (${relayClient.getBaseHttpUrl()})`
@@ -164,26 +254,10 @@ export function registerBrowserCommand(
         return;
       }
 
-      if (sub === "status") {
-        const reachable = await relayClient.ensureRelayRunning();
-        if (reachable) {
-          await relayClient.refreshTabs().catch(() => {});
+      if (rawSub === "tabs") {
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
         }
-        const status = relayClient.getStatus();
-        const cfg = relayClient.getConfig();
-        const ab = await checkAgentBrowser();
-        const lines = [
-          `Relay:          ${reachable ? `在线 (${cfg.host}:${cfg.port}, pid=${status?.pid ?? "?"})` : `离线 (${cfg.host}:${cfg.port})`}`,
-          `Chrome 扩展:    ${status?.extensionConnected ? `已连接 (${status.extensionId ?? "unknown"})` : "未连接（执行 /browser token 查看配对码）"}`,
-          `授权模式:       ${status?.authMode ?? "unknown"} (空闲自动释放: ${status?.idleDetachMinutes ?? 10} 分钟)`,
-          `标签页统计:     共 ${status?.tabCount ?? 0} 个，已挂载 ${status?.attachedTabIds.length ?? 0} 个${status?.attachedTabIds.length ? ` [${status.attachedTabIds.join(", ")}]` : ""}`,
-          `agent-browser:  ${ab.installed ? `已安装 (${ab.version ?? "ok"})` : "未检测到（请运行 npm i -g agent-browser）"}`,
-        ];
-        ctx.ui.notify(lines.join("\n"), status?.extensionConnected ? "info" : "warning");
-        return;
-      }
-
-      if (sub === "tabs") {
         const reachable = await relayClient.ensureRelayRunning();
         if (!reachable) {
           ctx.ui.notify("本地 Relay 未运行。", "error");
@@ -231,11 +305,14 @@ export function registerBrowserCommand(
         return;
       }
 
-      if (sub === "attach") {
+      if (rawSub === "attach") {
         const tabId = arg ? Number.parseInt(arg, 10) : NaN;
         if (!Number.isFinite(tabId) || tabId <= 0) {
           ctx.ui.notify("用法：/browser attach <tabId>", "warning");
           return;
+        }
+        if (!session.isEnabled()) {
+          await session.enable(ctx);
         }
         const res = await relayClient.attachTab(tabId);
         if (res.ok) {
@@ -246,7 +323,11 @@ export function registerBrowserCommand(
         return;
       }
 
-      if (sub === "detach") {
+      if (rawSub === "detach") {
+        if (!session.isEnabled()) {
+          ctx.ui.notify("Browser Tabs 当前未开启，输入 /browser 开启后可管理标签页挂载。", "warning");
+          return;
+        }
         if (!arg || arg === "all") {
           const detached = await relayClient.detachAll();
           ctx.ui.notify(
@@ -267,7 +348,10 @@ export function registerBrowserCommand(
         return;
       }
 
-      ctx.ui.notify("未知子命令。可用：status | tabs | token | ui | attach | detach | rotate-token | restart", "warning");
+      ctx.ui.notify(
+        "未知子命令。可用：on | off | status | tabs | token | ui | attach | detach | rotate-token | restart",
+        "warning",
+      );
     },
   });
 }
