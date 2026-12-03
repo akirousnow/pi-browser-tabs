@@ -11,13 +11,30 @@
 - **防误触机制**：自动跳过全大写环境变量（`$HOME`、`$PATH`、`${FOO}`）、已完成补全的 `$tab:<id>(...)`、转义写法 `\$tab:...` 以及无匹配项（如价格 `$100`）。
 
 ### 单 Tab 作用域隔离与多层安全防护
-- **短期能力 Token（Capability Token）**：为每个 Tab 签发独立 `cap_` 短期 Token（30 分钟滑动续期，断开挂载或关闭 Tab 时立即吊销），作用域严格限定在单个 Tab 内；主 Relay Token 永不进入模型上下文与 Shell 历史，且 URL 采用无转义 `base64url` 编码。若 Relay 响应未返回 `cap_` 能力 Token（例如版本错配），该 Tab 引用直接标记为 `[UNAVAILABLE]` 并给出 `[UNAUTHORIZED]` 原因，绝不回退到主 Relay Token。
+- **短期能力 Token（Capability Token）**：为每个 Tab 签发独立 `cap_` 短期 Token（30 分钟滑动续期——握手与每次已授权命令都会续期，断开挂载或关闭 Tab 时立即吊销），作用域严格限定在单个 Tab 内；主 Relay Token 永不进入模型上下文与 Shell 历史，且 URL 采用无转义 `base64url` 编码。若 Relay 响应未返回 `cap_` 能力 Token（例如版本错配），该 Tab 引用直接标记为 `[UNAVAILABLE]` 并给出 `[UNAUTHORIZED]` 原因，绝不回退到主 Relay Token。吊销不只作用于新连接：已建立的 CDP 连接会立即失权并以 `4403` 关闭（见下文「授权撤销与错误码」）。
 - **本地监听与 CSWSH 防御**：Relay 仅绑定 `127.0.0.1`（`localhost` 自动归一化为 `127.0.0.1`），Token 校验使用恒定时间比较（`timingSafeEqual`），严格拦截跨站网页 `Origin` 请求，配置文件以 `0600` 权限原子写入。配置或 `--host` 指向任何非回环地址时直接以配置错误拒绝启动，不会绑定到可路由网卡。
 - **绝不误关日常浏览器**：CDP Router 主动拦截 `Browser.close`，仅断开当前 CDP WebSocket 会话，保障用户真实 Chrome 窗口安全。
 - **双授权模式与敏感页屏蔽**：
   - 支持 **按需自动 Attach（`on-demand`）** 与 **仅手动白名单（`manual-allowlist`）** 两种模式，可在扩展 Popup 或网页右键菜单一键授权/撤销。
   - 自动屏蔽浏览器内部协议（`chrome://`、`chrome-extension://`、`devtools://`、`about:` 等）、Chrome Web Store 及自定义**域名黑名单**（自动覆盖子域名）。
-- **空闲自动回收与紧急断开**：支持配置空闲自动释放时间（默认 10 分钟，仅在无活跃 CDP 连接时自动 Detach），也可随时一键释放单个或全部调试挂载。
+- **空闲自动回收与紧急断开**：支持配置空闲自动释放时间（默认 10 分钟，仅在无活跃 CDP 连接时自动 Detach），也可随时一键释放单个或全部调试挂载。被回收或解挂的 Tab **不会静默自愈**：后续命令直接返回 `[DEBUGGER_DETACHED]`，必须重新挂载取得新的能力 Token。
+
+### 授权撤销与错误码
+
+授权状态以 Relay 的单一事实源（`ExtHub`）为准：**每条 CDP 命令在转发前都会重新校验**，而不是只在握手时校验一次。
+
+- **撤销时机**：`POST /api/tabs/<id>/detach`、`chrome.debugger` 被动断开（`debugger.detached`）、Tab 关闭（`tab.removed`）、扩展断连、能力 Token 过期（空闲回收器按 TTL 清理）。
+- **对已建立连接的影响**：立即清理该 Tab 的 CDP 会话并推送 `Target.detachedFromTarget`；主 Tab 的 WebSocket 以关闭码 **`4403`** 关闭（reason 形如 `Authorization revoked: <reason>`）。被撤销的是弹窗时只把该弹窗移出作用域，主 Tab 的连接继续可用。
+- **关闭码 / 错误码**：
+
+| 场景 | 关闭码 / 错误码 | 行为 |
+|---|---|---|
+| 能力 Token 过期或与当前授权不匹配 | `4403` + `[UNAUTHORIZED]` | 先回 `[UNAUTHORIZED]`，随后关闭连接；重新挂载才能取得新 Token |
+| 解挂 / 被动断开 / Tab 关闭 / 扩展断连 / 授权过期回收 | `4403`（reason 为 `DEBUGGER_DETACHED`、`TAB_NOT_FOUND`、`EXTENSION_DISCONNECTED`、`CAP_EXPIRED`） | 连接随授权一起失效，不再转发任何命令或事件 |
+| 命令发往未挂载的 Tab | `[DEBUGGER_DETACHED]` | 不隐式重新挂载，需重新 `attach` 取得新授权 |
+| 页面命中黑名单 / 手动白名单未授权 | `[TAB_RESTRICTED]` / `[TAB_NOT_ALLOWED]` | 命令在转发前被拒绝 |
+
+- **重新授权路径**：`POST /api/tabs/<id>/attach` 会重新挂载并签发新的 `cap_` 能力 Token，客户端应改用新 URL 重连，而不是复用旧连接或旧 Token。
 
 ### 完整 CDP 路由与 `agent-browser` 深度协同
 - **复用日常登录态**：直接操作你已打开并登录的真实标签页，无需重新认证或启动独立无头浏览器。

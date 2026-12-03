@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import type { WebSocket } from "ws";
 import type { CdpTargetInfo, TabInfo } from "@pi-browser-tabs/protocol";
 import {
+  type AuthorizationRevocationReason,
+  type AuthorizationRevokedPayload,
   type DebuggerEventPayload,
   type ExtHub,
   RelayRpcError,
@@ -10,9 +12,13 @@ import {
   toTargetId,
 } from "./ext-hub.js";
 
+/**
+ * `grantToken` is the capability token that authorized the handshake. A master-token
+ * handshake leaves it undefined, so the tab's mount state alone decides its validity.
+ */
 export type CdpClientScope =
-  | { kind: "tab"; primaryTabId: number; allowedTabIds: Set<number> }
-  | { kind: "all" };
+  | { kind: "tab"; primaryTabId: number; allowedTabIds: Set<number>; grantToken?: string }
+  | { kind: "all"; grantToken?: string };
 
 interface CdpRequestMessage {
   id: number;
@@ -68,6 +74,10 @@ export class CdpRouter {
 
     extHub.on("tabRemoved", (tabId: number) => {
       this.handleTabRemoved(tabId);
+    });
+
+    extHub.on("authorizationRevoked", (payload: AuthorizationRevokedPayload) => {
+      this.handleAuthorizationRevoked(payload.tabId, payload.reason);
     });
   }
 
@@ -226,6 +236,10 @@ export class CdpRouter {
     }
 
     try {
+      const targetTabId = this.resolveCommandTabId(client, msg);
+      if (targetTabId !== undefined) {
+        this.assertClientTabAccess(client, targetTabId);
+      }
       if (msg.sessionId) {
         await this.handleSessionCommand(client, msg);
       } else {
@@ -240,7 +254,48 @@ export class CdpRouter {
             : String(err);
       const isMethodNotFound = message.toLowerCase().includes("wasn't found");
       this.sendError(client.ws, msg.id, isMethodNotFound ? -32601 : -32000, message, msg.sessionId);
+      if (err instanceof RelayRpcError && err.code === "UNAUTHORIZED") {
+        // A revoked grant must not leave a usable socket behind: 4403 forces the client to
+        // re-attach (and therefore re-authorize) before issuing any further command.
+        client.ws.close(4403, "Capability grant revoked");
+      }
     }
+  }
+
+  /** Resolve the tab a message targets: session routes win, root commands use the primary tab. */
+  private resolveCommandTabId(client: CdpClientState, msg: CdpRequestMessage): number | undefined {
+    if (msg.sessionId) {
+      return client.sessionRoutes.get(msg.sessionId)?.tabId;
+    }
+    return client.scope.kind === "tab" ? client.scope.primaryTabId : undefined;
+  }
+
+  /**
+   * Authorization gate applied to every client message before dispatch. A revoked grant, a
+   * restricted page or an out-of-scope tab can never reach the Chrome extension.
+   */
+  private assertClientTabAccess(client: CdpClientState, tabId: number): void {
+    if (client.scope.kind !== "tab") return;
+    if (!client.scope.allowedTabIds.has(tabId)) {
+      throw new RelayRpcError(
+        "TAB_NOT_ALLOWED",
+        `Chrome tab ${tabId} is outside this CDP client scope`,
+      );
+    }
+    if (
+      tabId === client.scope.primaryTabId &&
+      !this.extHub.isTabCapTokenCurrent(client.scope.grantToken, tabId)
+    ) {
+      throw new RelayRpcError(
+        "UNAUTHORIZED",
+        `Capability grant for Chrome tab ${tabId} is no longer valid; re-attach the tab for a new grant`,
+      );
+    }
+    // Keep the grant alive while the connection is in use, whatever tab the message targets.
+    if (client.scope.grantToken) {
+      this.extHub.renewTabCapToken(client.scope.primaryTabId);
+    }
+    this.extHub.assertTabOperable(tabId);
   }
 
   private async handleRootCommand(client: CdpClientState, msg: CdpRequestMessage): Promise<void> {
@@ -487,7 +542,15 @@ export class CdpRouter {
         // Support clients treating `/cdp/<token>/tab/<tabId>` as a direct Page-level WS!
         if (client.scope.kind === "tab") {
           const tabId = client.scope.primaryTabId;
-          await this.extHub.ensureAttached(tabId);
+          const tab = this.extHub.assertTabOperable(tabId);
+          // Never re-attach implicitly: a detached tab must be re-authorized by a new
+          // attach call instead of silently regaining a debugger session.
+          if (!tab.attached) {
+            throw new RelayRpcError(
+              "DEBUGGER_DETACHED",
+              `Chrome tab ${tabId} is no longer attached; re-attach it to obtain a new grant`,
+            );
+          }
           this.holdTabRef(client, tabId);
           client.directPageMode = true;
           const result = await this.extHub.sendCdpCommand(tabId, msg.method, msg.params);
@@ -614,27 +677,64 @@ export class CdpRouter {
     }
   }
 
+  /**
+   * Drop every CDP session route this client holds for `tabId` and release its refcount.
+   * Returns the synthetic root sessionId so callers can emit `Target.detachedFromTarget`.
+   */
+  private dropTabSessions(client: CdpClientState, tabId: number): string | undefined {
+    const rootSessionId = client.rootSessionsByTab.get(tabId);
+    if (rootSessionId) {
+      client.rootSessionsByTab.delete(tabId);
+      client.sessionRoutes.delete(rootSessionId);
+    }
+    for (const [key, childSid] of [...client.childReverseMap.entries()]) {
+      if (key.startsWith(`${tabId}:`)) {
+        client.childReverseMap.delete(key);
+        client.sessionRoutes.delete(childSid);
+      }
+    }
+    this.releaseTabRef(client, tabId);
+    return rootSessionId;
+  }
+
   private handleExtensionDebuggerDetached(tabId: number, _reason: string): void {
     for (const client of this.clients) {
-      const rootSessionId = client.rootSessionsByTab.get(tabId);
+      const rootSessionId = this.dropTabSessions(client, tabId);
+      if (!rootSessionId) continue;
+      this.sendJson(client.ws, {
+        method: "Target.detachedFromTarget",
+        params: {
+          sessionId: rootSessionId,
+          targetId: toTargetId(tabId),
+        },
+      });
+    }
+  }
+
+  /**
+   * The tab lost its authorization (detached, closed, grant expired, extension gone).
+   * Sessions riding on it are dropped and the primary tab's socket is closed with 4403,
+   * because the whole connection was authorized for that tab. A revoked popup only shrinks
+   * the scope so the primary tab's session keeps working.
+   */
+  private handleAuthorizationRevoked(tabId: number, reason: AuthorizationRevocationReason): void {
+    for (const client of this.clients) {
+      const inScope = client.scope.kind === "all" || client.scope.allowedTabIds.has(tabId);
+      if (!inScope) continue;
+
+      const rootSessionId = this.dropTabSessions(client, tabId);
       if (rootSessionId) {
-        client.rootSessionsByTab.delete(tabId);
-        client.sessionRoutes.delete(rootSessionId);
-        // Also remove any child sessions of this tab
-        for (const [key, childSid] of [...client.childReverseMap.entries()]) {
-          if (key.startsWith(`${tabId}:`)) {
-            client.childReverseMap.delete(key);
-            client.sessionRoutes.delete(childSid);
-          }
-        }
-        this.releaseTabRef(client, tabId);
         this.sendJson(client.ws, {
           method: "Target.detachedFromTarget",
-          params: {
-            sessionId: rootSessionId,
-            targetId: toTargetId(tabId),
-          },
+          params: { sessionId: rootSessionId, targetId: toTargetId(tabId) },
         });
+      }
+
+      if (client.scope.kind !== "tab") continue;
+      if (client.scope.primaryTabId === tabId) {
+        client.ws.close(4403, `Authorization revoked: ${reason}`);
+      } else {
+        client.scope.allowedTabIds.delete(tabId);
       }
     }
   }

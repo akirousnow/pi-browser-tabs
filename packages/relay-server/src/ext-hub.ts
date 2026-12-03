@@ -39,6 +39,17 @@ export interface DebuggerEventPayload {
   params?: Record<string, unknown>;
 }
 
+/**
+ * Why a tab stopped being operable. Emitted through `authorizationRevoked` so `CdpRouter`
+ * can drop live CDP sessions instead of letting them outlive their authorization.
+ */
+export type AuthorizationRevocationReason = ErrorCode | "CAP_EXPIRED";
+
+export interface AuthorizationRevokedPayload {
+  tabId: number;
+  reason: AuthorizationRevocationReason;
+}
+
 export interface ExtHubOptions {
   host: string;
   port: number;
@@ -95,7 +106,7 @@ export class ExtHub extends EventEmitter {
     this.capTokenTtlMs = options.capTokenTtlMs ?? DEFAULT_CAP_TOKEN_TTL_MS;
 
     this.idleTimer = setInterval(() => {
-      void this.reapIdleAttachedTabs();
+      this.runIdleMaintenance();
     }, this.idleCheckIntervalMs);
     this.idleTimer.unref();
   }
@@ -140,8 +151,50 @@ export class ExtHub extends EventEmitter {
     return true;
   }
 
+  /** Current capability token for a tab, dropping the grant if it already expired. */
+  getTabCapToken(tabId: number): string | undefined {
+    const entry = this.tabCapTokens.get(tabId);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.tabCapTokens.delete(tabId);
+      return undefined;
+    }
+    return entry.token;
+  }
+
+  /**
+   * Whether the credential a live CDP client presented is still the tab's current grant.
+   * A client that handshook with the master relay token has no per-tab grant, so its
+   * authorization is decided by the tab's mount state alone.
+   */
+  isTabCapTokenCurrent(token: string | undefined, tabId: number): boolean {
+    if (!token) return true;
+    const current = this.getTabCapToken(tabId);
+    return current !== undefined && safeTokenEquals(token, current);
+  }
+
+  /**
+   * Slide the grant expiry after an authorized command, mirroring what the handshake
+   * verifier does on reconnect, so only genuinely idle grants expire.
+   */
+  renewTabCapToken(tabId: number): void {
+    const entry = this.tabCapTokens.get(tabId);
+    if (entry && entry.expiresAt > Date.now()) {
+      entry.expiresAt = Date.now() + this.capTokenTtlMs;
+    }
+  }
+
   revokeTabCapToken(tabId: number): void {
     this.tabCapTokens.delete(tabId);
+  }
+
+  /**
+   * Invalidate every grant for a tab and tell `CdpRouter` to tear down the CDP sessions
+   * that were riding on it. Emitting is what makes revocation immediate for open sockets.
+   */
+  revokeTabAuthorization(tabId: number, reason: AuthorizationRevocationReason): void {
+    this.revokeTabCapToken(tabId);
+    this.emit("authorizationRevoked", { tabId, reason } satisfies AuthorizationRevokedPayload);
   }
 
   setBoundPort(port: number): void {
@@ -240,11 +293,18 @@ export class ExtHub extends EventEmitter {
         this.ws = null;
         this.extensionId = undefined;
         this.stopHeartbeat();
+        const revokedTabIds = [...this.tabs.keys()];
         this.tabs.clear();
         this.lastActivityAt.clear();
         this.pendingAttaches.clear();
         this.tabCapTokens.clear();
         this.rejectAllPending("EXTENSION_DISCONNECTED", "Chrome extension disconnected");
+        for (const tabId of revokedTabIds) {
+          this.emit("authorizationRevoked", {
+            tabId,
+            reason: "EXTENSION_DISCONNECTED",
+          } satisfies AuthorizationRevokedPayload);
+        }
         this.emit("tabsChanged", this.getTabs());
         this.emit("statusChanged", this.getStatus());
       }
@@ -354,6 +414,8 @@ export class ExtHub extends EventEmitter {
         this.tabCapTokens.delete(msg.tabId);
         if (existed) {
           this.emit("tabRemoved", msg.tabId);
+          // Closed tab: nothing may keep driving it, and its grant is gone for good.
+          this.revokeTabAuthorization(msg.tabId, "TAB_NOT_FOUND");
           this.emit("tabsChanged", this.getTabs());
           this.emit("statusChanged", this.getStatus());
         }
@@ -388,7 +450,7 @@ export class ExtHub extends EventEmitter {
           tab.attached = false;
         }
         this.lastActivityAt.delete(msg.tabId);
-        this.tabCapTokens.delete(msg.tabId);
+        this.revokeTabAuthorization(msg.tabId, "DEBUGGER_DETACHED");
         this.emit("debuggerDetached", { tabId: msg.tabId, reason: msg.reason });
         this.emit("tabsChanged", this.getTabs());
         this.emit("statusChanged", this.getStatus());
@@ -456,7 +518,12 @@ export class ExtHub extends EventEmitter {
     });
   }
 
-  assertTabAttachable(tabId: number): TabInfo {
+  /**
+   * Single source of truth for "may this tab be driven right now": it exists, it is not
+   * restricted, and it passes the manual allowlist. Every CDP command and every mount goes
+   * through this, so policy drift cannot happen in two places.
+   */
+  assertTabOperable(tabId: number): TabInfo {
     const tab = this.tabs.get(tabId);
     if (!tab) {
       throw new RelayRpcError("TAB_NOT_FOUND", `Chrome tab ${tabId} not found or already closed`);
@@ -474,6 +541,11 @@ export class ExtHub extends EventEmitter {
       );
     }
     return tab;
+  }
+
+  /** Mounting a tab requires the same authorization as driving it. */
+  assertTabAttachable(tabId: number): TabInfo {
+    return this.assertTabOperable(tabId);
   }
 
   async ensureAttached(tabId: number): Promise<CdpTargetInfo> {
@@ -515,15 +587,20 @@ export class ExtHub extends EventEmitter {
   async detachTab(tabId: number): Promise<boolean> {
     if (!this.isExtensionConnected()) return false;
     const res = await this.callExt<{ detached: boolean }>("debugger.detach", { tabId });
+    this.markTabDetached(tabId, "DEBUGGER_DETACHED");
+    return res.detached;
+  }
+
+  /** Clear mount state, revoke the grant and notify live CDP clients in one place. */
+  private markTabDetached(tabId: number, reason: AuthorizationRevocationReason): void {
     const tab = this.tabs.get(tabId);
     if (tab) {
       tab.attached = false;
     }
     this.lastActivityAt.delete(tabId);
-    this.tabCapTokens.delete(tabId);
+    this.revokeTabAuthorization(tabId, reason);
     this.emit("tabsChanged", this.getTabs());
     this.emit("statusChanged", this.getStatus());
-    return res.detached;
   }
 
   async detachAll(): Promise<number[]> {
@@ -578,6 +655,20 @@ export class ExtHub extends EventEmitter {
     this.emit("tabsChanged", this.getTabs());
     this.emit("statusChanged", this.getStatus());
     return res.closed;
+  }
+
+  private runIdleMaintenance(): void {
+    this.reapExpiredCapGrants();
+    void this.reapIdleAttachedTabs();
+  }
+
+  /** Idle timer pass: expired grants must lose their live connections, not only new ones. */
+  private reapExpiredCapGrants(): void {
+    const now = Date.now();
+    for (const [tabId, entry] of [...this.tabCapTokens]) {
+      if (entry.expiresAt > now) continue;
+      this.revokeTabAuthorization(tabId, "CAP_EXPIRED");
+    }
   }
 
   private async reapIdleAttachedTabs(): Promise<void> {

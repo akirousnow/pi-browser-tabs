@@ -17,11 +17,172 @@ function waitForOpen(ws: WebSocket): Promise<void> {
   });
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Fail fast instead of hanging until the vitest timeout when an expected revocation never happens. */
+async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function makeTab(tabId: number, overrides: Partial<TabInfo> = {}): TabInfo {
+  return {
+    tabId,
+    windowId: 1,
+    index: tabId,
+    title: `Tab ${tabId}`,
+    url: `http://localhost:${3000 + tabId}`,
+    active: false,
+    pinned: false,
+    incognito: false,
+    attached: false,
+    allowed: false,
+    restricted: false,
+    ...overrides,
+  };
+}
+
+async function attachTab(port: number, token: string, tabId: number) {
+  const res = await fetch(`http://127.0.0.1:${port}/api/tabs/${tabId}/attach`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as { cdpToken: string; cdpUrl: string };
+}
+
+interface MockExtension {
+  ws: WebSocket;
+  attachCalls: number[];
+  detachCalls: number[];
+  receivedCommands: Array<{ tabId: number; sessionId?: string; method: string; params?: any }>;
+  send(msg: ExtToRelayMessage): void;
+}
+
+/**
+ * Minimal mock Chrome extension: answers ping/rpc and records attach/detach/sendCommand so
+ * revocation tests can prove the relay neither forwards commands nor silently re-attaches.
+ */
+async function createMockExtension(
+  port: number,
+  token: string,
+  tabs: TabInfo[],
+  options: { authMode?: "on-demand" | "manual-allowlist"; blockedDomains?: string[] } = {},
+): Promise<MockExtension> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ext?token=${token}`);
+  const attachCalls: number[] = [];
+  const detachCalls: number[] = [];
+  const receivedCommands: MockExtension["receivedCommands"] = [];
+  const send = (msg: ExtToRelayMessage) => ws.send(JSON.stringify(msg));
+
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString("utf8")) as RelayToExtMessage;
+    if (msg.type === "ping") {
+      send({ type: "pong", ts: msg.ts });
+      return;
+    }
+    if (msg.type !== "rpc.request") return;
+    const tabId = Number(msg.params?.tabId);
+    switch (msg.method) {
+      case "debugger.attach": {
+        attachCalls.push(tabId);
+        send({
+          type: "rpc.response",
+          id: msg.id,
+          ok: true,
+          result: {
+            tabId,
+            targetInfo: {
+              targetId: `tab-${tabId}`,
+              type: "page",
+              title: `Tab ${tabId}`,
+              url: `http://localhost:${3000 + tabId}`,
+              attached: true,
+              canAccessOpener: false,
+            },
+          },
+        });
+        return;
+      }
+      case "debugger.detach": {
+        detachCalls.push(tabId);
+        send({ type: "rpc.response", id: msg.id, ok: true, result: { detached: true } });
+        return;
+      }
+      case "debugger.sendCommand": {
+        const sessionId =
+          typeof msg.params?.sessionId === "string" ? msg.params.sessionId : undefined;
+        receivedCommands.push({
+          tabId,
+          sessionId,
+          method: String(msg.params?.method),
+          params: msg.params?.params,
+        });
+        send({
+          type: "rpc.response",
+          id: msg.id,
+          ok: true,
+          result: { result: { type: "string", value: `ok:${tabId}` } },
+        });
+        return;
+      }
+      default: {
+        send({ type: "rpc.response", id: msg.id, ok: true, result: {} });
+      }
+    }
+  });
+
+  await waitForOpen(ws);
+  send({
+    type: "hello",
+    extensionId: "mock-ext",
+    version: "0.2.0",
+    browserProduct: "Chrome/158.0.8127.36",
+    userAgent: "Mozilla/5.0 Chrome/158.0.8127.36",
+    authMode: options.authMode ?? "on-demand",
+    blockedDomains: options.blockedDomains ?? [],
+    idleDetachMinutes: 10,
+  });
+  send({ type: "tabs.sync", tabs });
+  await sleep(30);
+  return { ws, attachCalls, detachCalls, receivedCommands, send };
+}
+
+interface CloseInfo {
+  code: number;
+  reason: string;
+}
+
 function createCdpClient(url: string, headers?: Record<string, string>) {
   const ws = new WebSocket(url, { headers });
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   const events: Array<{ method: string; params?: any; sessionId?: string }> = [];
   let nextId = 1;
+  let closeInfo: CloseInfo | null = null;
+  let resolveClosed: (info: CloseInfo) => void = () => {};
+  const closed = new Promise<CloseInfo>((resolve) => {
+    resolveClosed = resolve;
+  });
+
+  ws.on("close", (code, reason) => {
+    closeInfo = { code, reason: reason.toString("utf8") };
+    resolveClosed(closeInfo);
+    for (const [, p] of pending) {
+      p.reject(new Error(`CDP socket closed (${code}) before the command completed`));
+    }
+    pending.clear();
+  });
 
   ws.on("message", (raw) => {
     const msg = JSON.parse(raw.toString("utf8"));
@@ -42,6 +203,10 @@ function createCdpClient(url: string, headers?: Record<string, string>) {
   return {
     ws,
     events,
+    closed,
+    get closeInfo(): CloseInfo | null {
+      return closeInfo;
+    },
     ready: waitForOpen(ws),
     send(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<any> {
       const id = nextId++;
@@ -511,5 +676,231 @@ describe("Relay Server + Scoped CDP Router", () => {
       blockedDomains: ["example.org"],
       idleDetachMinutes: 3,
     });
+  });
+
+  it("revokes an open scoped CDP connection when the tab is detached", async () => {
+    const token = "detach_revocation_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    expect(ext.attachCalls).toEqual([101]);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
+      .params.sessionId as string;
+    const before = await cdp.send("Runtime.evaluate", { expression: "document.title" }, rootSessionId);
+    expect(before.result.value).toBe("ok:101");
+    const commandsBeforeDetach = ext.receivedCommands.length;
+
+    const detachRes = await fetch(`http://127.0.0.1:${relay.port}/api/tabs/101/detach`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(detachRes.status).toBe(200);
+    expect(ext.detachCalls).toEqual([101]);
+
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      1_000,
+      "scoped CDP socket stayed open after the tab was detached",
+    );
+    expect(closeInfo.code).toBe(4403);
+    expect(closeInfo.reason).toContain("Authorization revoked");
+    expect(cdp.events.some((e) => e.method === "Target.detachedFromTarget")).toBe(true);
+
+    // Nothing is forwarded afterwards, and the detached tab is never silently re-attached.
+    await sleep(50);
+    expect(ext.receivedCommands.length).toBe(commandsBeforeDetach);
+    expect(ext.attachCalls).toEqual([101]);
+
+    // Revocation also invalidates the capability token for brand new connections.
+    await expect(
+      waitForOpen(new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, attach.cdpToken, 101))),
+    ).rejects.toThrow();
+  });
+
+  it("rejects the next command once the capability grant expires", async () => {
+    const token = "cap_expiry_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+      capTokenTtlMs: 40,
+      // Keep the idle reaper out of the way: this case asserts the per-message gate.
+      idleCheckIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
+      .params.sessionId as string;
+
+    await sleep(80);
+
+    await expect(
+      cdp.send("Runtime.evaluate", { expression: "1" }, rootSessionId),
+    ).rejects.toThrow(/UNAUTHORIZED/);
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      1_000,
+      "scoped CDP socket stayed open after UNAUTHORIZED",
+    );
+    expect(closeInfo.code).toBe(4403);
+  });
+
+  it("reaps expired capability grants and closes idle scoped clients", async () => {
+    const token = "cap_reaper_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+      capTokenTtlMs: 30,
+      idleCheckIntervalMs: 10,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      2_000,
+      "idle reaper did not close the scoped socket of an expired grant",
+    );
+    expect(closeInfo.code).toBe(4403);
+    expect(closeInfo.reason).toContain("CAP_EXPIRED");
+  });
+
+  it("closes scoped CDP clients when chrome.debugger detaches", async () => {
+    const token = "debugger_detached_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+
+    ext.send({ type: "debugger.detached", tabId: 101, reason: "canceled_by_user" });
+
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      1_000,
+      "scoped CDP socket stayed open after chrome.debugger detached",
+    );
+    expect(closeInfo.code).toBe(4403);
+
+    const statusRes = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(((await statusRes.json()) as RelayStatus).attachedTabIds).toEqual([]);
+  });
+
+  it("rejects commands for a tab that navigated to a blocked domain", async () => {
+    const token = "restricted_navigation_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
+      .params.sessionId as string;
+
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(101, {
+        active: true,
+        attached: true,
+        url: "https://bank.example/login",
+        restricted: true,
+        restrictedReason: "Blocked domain (bank.example)",
+      }),
+    });
+    await sleep(30);
+
+    await expect(
+      cdp.send("Runtime.evaluate", { expression: "1" }, rootSessionId),
+    ).rejects.toThrow(/TAB_RESTRICTED/);
+  });
+
+  it("does not implicitly re-attach a detached tab on root commands", async () => {
+    const token = "no_implicit_reattach_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    // Master-token handshake on a scoped URL: no capability grant, mount state decides.
+    const cdp = createCdpClient(buildScopedCdpUrl("127.0.0.1", relay.port, token, 101));
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+
+    await expect(cdp.send("Runtime.evaluate", { expression: "1" })).rejects.toThrow(
+      /DEBUGGER_DETACHED/,
+    );
+    expect(ext.attachCalls).toEqual([]);
+    expect(ext.receivedCommands).toEqual([]);
   });
 });
