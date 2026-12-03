@@ -56,7 +56,11 @@ async function waitFor(predicate: () => boolean, message: string, ms = 2_000): P
   }
 }
 
-function createFakeChrome(authMode: "on-demand" | "manual-allowlist", token: string) {
+function createFakeChrome(
+  authMode: "on-demand" | "manual-allowlist",
+  token: string,
+  blockedDomains: string[] = [],
+) {
   const sessionWrites: any[] = [];
   const createdTab = {
     id: 42,
@@ -109,7 +113,7 @@ function createFakeChrome(authMode: "on-demand" | "manual-allowlist", token: str
             token,
             enabled: true,
             authMode,
-            blockedDomains: [],
+            blockedDomains,
             idleDetachMinutes: 10,
           },
         })),
@@ -128,9 +132,12 @@ function createFakeChrome(authMode: "on-demand" | "manual-allowlist", token: str
 }
 
 /** Load a fresh background service worker module wired to the fake Chrome + WebSocket. */
-async function bootExtension(authMode: "on-demand" | "manual-allowlist") {
+async function bootExtension(
+  authMode: "on-demand" | "manual-allowlist",
+  options: { blockedDomains?: string[] } = {},
+) {
   const token = `relay-token-${authMode}`;
-  const { chrome, sessionWrites } = createFakeChrome(authMode, token);
+  const { chrome, sessionWrites } = createFakeChrome(authMode, token, options.blockedDomains);
   sent = [];
   vi.stubGlobal("chrome", chrome);
   vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -217,5 +224,96 @@ describe("chrome-extension background tab.create authorization", () => {
     const attach = await waitForResponse(2);
     expect(attach.ok).toBe(true);
     expect(chrome.debugger.attach).toHaveBeenCalledWith({ tabId: 42 }, "1.3");
+  });
+});
+
+describe("chrome-extension background command forwarding authorization", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    FakeWebSocket.instances = [];
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+    FakeWebSocket.instances = [];
+  });
+
+  /** Make chrome.tabs.get report a live tab whose URL the gate has to re-evaluate. */
+  function reportTab(chrome: any, url: string): void {
+    chrome.tabs.get.mockImplementation(async (tabId: number) => ({
+      id: tabId,
+      windowId: 1,
+      index: 0,
+      title: "Live Tab",
+      url,
+      active: true,
+      pinned: false,
+      incognito: false,
+    }));
+  }
+
+  it("refuses to forward a command once the tab navigated onto the blocklist", async () => {
+    const { chrome, rpc } = await bootExtension("on-demand", { blockedDomains: ["bank.example"] });
+    reportTab(chrome, "https://bank.example/login");
+
+    rpc(1, "debugger.sendCommand", {
+      tabId: 101,
+      method: "Runtime.evaluate",
+      params: { expression: "document.cookie" },
+    });
+    const response = await waitForResponse(1);
+
+    expect(response.ok).toBe(false);
+    expect(response.errorCode).toBe("TAB_RESTRICTED");
+    expect(response.errorMessage).toContain("bank.example");
+    // Nothing reached Chrome, and the mount is dropped so the relay sees debugger.detached.
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+    expect(chrome.debugger.detach).toHaveBeenCalledWith({ tabId: 101 });
+  });
+
+  it("refuses to forward a command to a tab the user never allowed in manual-allowlist mode", async () => {
+    const { chrome, rpc } = await bootExtension("manual-allowlist");
+    reportTab(chrome, "https://example.com/dashboard");
+
+    rpc(1, "debugger.sendCommand", { tabId: 303, method: "Runtime.evaluate", params: {} });
+    const response = await waitForResponse(1);
+
+    expect(response.ok).toBe(false);
+    expect(response.errorCode).toBe("TAB_NOT_ALLOWED");
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+    expect(chrome.debugger.detach).toHaveBeenCalledWith({ tabId: 303 });
+  });
+
+  it("keeps forwarding commands for an unrestricted tab in on-demand mode", async () => {
+    const { chrome, rpc } = await bootExtension("on-demand", { blockedDomains: ["bank.example"] });
+    reportTab(chrome, "https://github.com/pi-browser-tabs");
+
+    rpc(1, "debugger.sendCommand", {
+      tabId: 101,
+      method: "Runtime.evaluate",
+      params: { expression: "1 + 1" },
+    });
+    const response = await waitForResponse(1);
+
+    expect(response.ok).toBe(true);
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith(
+      { tabId: 101 },
+      "Runtime.evaluate",
+      { expression: "1 + 1" },
+    );
+    expect(chrome.debugger.detach).not.toHaveBeenCalled();
+  });
+
+  it("reports TAB_NOT_FOUND instead of forwarding when the tab is already gone", async () => {
+    const { chrome, rpc } = await bootExtension("on-demand");
+    chrome.tabs.get.mockRejectedValue(new Error("No tab with id: 404."));
+
+    rpc(1, "debugger.sendCommand", { tabId: 404, method: "Runtime.evaluate", params: {} });
+    const response = await waitForResponse(1);
+
+    expect(response.ok).toBe(false);
+    expect(response.errorCode).toBe("TAB_NOT_FOUND");
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
   });
 });
