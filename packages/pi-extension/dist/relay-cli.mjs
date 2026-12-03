@@ -3772,12 +3772,65 @@ var DEFAULT_IDLE_DETACH_MINUTES = 10;
 var DEFAULT_CAP_TOKEN_TTL_MS = 30 * 60 * 1e3;
 var PROTOCOL_VERSION = "0.2.0";
 
+// ../protocol/dist/authorization.js
+var RELAY_LOOPBACK_HOSTS = ["127.0.0.1"];
+function isLoopbackRelayHost(host) {
+  return RELAY_LOOPBACK_HOSTS.includes(host);
+}
+var CAP_TOKEN_PREFIX = "cap_";
+function isCapabilityToken(value) {
+  return typeof value === "string" && value.startsWith(CAP_TOKEN_PREFIX);
+}
+function normalizeAuthorizationPolicy(raw) {
+  return {
+    authMode: raw?.authMode === "manual-allowlist" ? "manual-allowlist" : "on-demand",
+    blockedDomains: Array.isArray(raw?.blockedDomains) ? raw.blockedDomains.map((domain) => String(domain).trim()).filter(Boolean) : [],
+    idleDetachMinutes: typeof raw?.idleDetachMinutes === "number" && raw.idleDetachMinutes >= 0 ? raw.idleDetachMinutes : DEFAULT_IDLE_DETACH_MINUTES
+  };
+}
+function evaluateTabAuthorization(tab, policy) {
+  if (tab.restricted) {
+    return {
+      ok: false,
+      code: "TAB_RESTRICTED",
+      message: `Chrome tab ${tab.tabId} is restricted: ${tab.restrictedReason ?? tab.url}`
+    };
+  }
+  if (policy.authMode === "manual-allowlist" && !tab.allowed) {
+    return {
+      ok: false,
+      code: "TAB_NOT_ALLOWED",
+      message: `Chrome tab ${tab.tabId} is not allowed in manual-allowlist mode; allow it in the Chrome extension popup first`
+    };
+  }
+  return { ok: true };
+}
+
 // ../protocol/dist/token-parser.js
 function buildScopedCdpUrl(host, port, token, tabId) {
   return `ws://${host}:${port}/cdp/${encodeURIComponent(token)}/tab/${tabId}`;
 }
 
 // src/config.ts
+var RelayConfigError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "RelayConfigError";
+  }
+};
+function normalizeRelayHost(input) {
+  const raw = (input ?? "").trim().toLowerCase();
+  if (!raw) {
+    return DEFAULT_RELAY_HOST;
+  }
+  const host = raw === "localhost" ? DEFAULT_RELAY_HOST : raw;
+  if (!isLoopbackRelayHost(host)) {
+    throw new RelayConfigError(
+      `Relay host must be a loopback address (${RELAY_LOOPBACK_HOSTS.join(", ")}); refusing to use "${input}"`
+    );
+  }
+  return host;
+}
 function getDefaultRelayConfigDir() {
   const override = process.env.PI_BROWSER_RELAY_DIR?.trim();
   if (override) {
@@ -3830,7 +3883,7 @@ function ensureRelayConfig(options) {
   const envPort = process.env.PI_BROWSER_RELAY_PORT ? Number.parseInt(process.env.PI_BROWSER_RELAY_PORT, 10) : void 0;
   const envToken = process.env.PI_BROWSER_RELAY_TOKEN?.trim();
   const next = {
-    host: options?.host ?? existing?.host ?? DEFAULT_RELAY_HOST,
+    host: normalizeRelayHost(options?.host ?? existing?.host),
     port: options?.port ?? (envPort && Number.isInteger(envPort) ? envPort : void 0) ?? existing?.port ?? DEFAULT_RELAY_PORT,
     token: options?.token ?? envToken ?? existing?.token ?? generateAuthToken(),
     pid: existing?.pid,
@@ -3944,9 +3997,7 @@ var ExtHub = class extends EventEmitter {
   extensionId;
   browserProduct = FALLBACK_BROWSER_PRODUCT;
   userAgent = FALLBACK_USER_AGENT;
-  authMode = "on-demand";
-  blockedDomains = [];
-  idleDetachMinutes = DEFAULT_IDLE_DETACH_MINUTES;
+  policy = normalizeAuthorizationPolicy(void 0);
   tabs = /* @__PURE__ */ new Map();
   pendingRpcs = /* @__PURE__ */ new Map();
   pendingAttaches = /* @__PURE__ */ new Map();
@@ -3973,7 +4024,7 @@ var ExtHub = class extends EventEmitter {
     this.idleCheckIntervalMs = options.idleCheckIntervalMs ?? 3e4;
     this.capTokenTtlMs = options.capTokenTtlMs ?? DEFAULT_CAP_TOKEN_TTL_MS;
     this.idleTimer = setInterval(() => {
-      void this.reapIdleAttachedTabs();
+      this.runIdleMaintenance();
     }, this.idleCheckIntervalMs);
     this.idleTimer.unref();
   }
@@ -3995,7 +4046,7 @@ var ExtHub = class extends EventEmitter {
       existing.expiresAt = now + this.capTokenTtlMs;
       return { token: existing.token, expiresAt: existing.expiresAt };
     }
-    const token = `cap_${crypto3.randomBytes(18).toString("base64url")}`;
+    const token = `${CAP_TOKEN_PREFIX}${crypto3.randomBytes(18).toString("base64url")}`;
     const expiresAt = now + this.capTokenTtlMs;
     this.tabCapTokens.set(tabId, { token, expiresAt });
     return { token, expiresAt };
@@ -4014,11 +4065,93 @@ var ExtHub = class extends EventEmitter {
     entry.expiresAt = now + this.capTokenTtlMs;
     return true;
   }
+  /** Current capability token for a tab, dropping the grant if it already expired. */
+  getTabCapToken(tabId) {
+    const entry = this.tabCapTokens.get(tabId);
+    if (!entry) return void 0;
+    if (entry.expiresAt <= Date.now()) {
+      this.tabCapTokens.delete(tabId);
+      return void 0;
+    }
+    return entry.token;
+  }
+  /**
+   * Whether the credential a live CDP client presented is still the tab's current grant.
+   * A client that handshook with the master relay token has no per-tab grant, so its
+   * authorization is decided by the tab's mount state alone.
+   */
+  isTabCapTokenCurrent(token, tabId) {
+    if (!token) return true;
+    const current = this.getTabCapToken(tabId);
+    return current !== void 0 && safeTokenEquals(token, current);
+  }
+  /**
+   * Slide the grant expiry after an authorized command, mirroring what the handshake
+   * verifier does on reconnect, so only genuinely idle grants expire.
+   */
+  renewTabCapToken(tabId) {
+    const entry = this.tabCapTokens.get(tabId);
+    if (entry && entry.expiresAt > Date.now()) {
+      entry.expiresAt = Date.now() + this.capTokenTtlMs;
+    }
+  }
   revokeTabCapToken(tabId) {
     this.tabCapTokens.delete(tabId);
   }
+  /**
+   * Invalidate every grant for a tab and tell `CdpRouter` to tear down the CDP sessions
+   * that were riding on it. Emitting is what makes revocation immediate for open sockets.
+   */
+  revokeTabAuthorization(tabId, reason) {
+    this.revokeTabCapToken(tabId);
+    this.emit("authorizationRevoked", { tabId, reason });
+  }
   setBoundPort(port) {
     this.port = port;
+  }
+  /**
+   * Install a new policy and enforce it against what is already mounted: a policy change is
+   * a transition, so a tab that used to pass and no longer does loses its grant right away
+   * instead of keeping a live CDP session that the new policy forbids.
+   */
+  applyPolicy(raw) {
+    const previous = this.policy;
+    this.policy = normalizeAuthorizationPolicy(raw);
+    this.emit("statusChanged", this.getStatus());
+    this.recheckPolicyTightening(previous);
+  }
+  /** Reason a tab went from operable to inoperable, or undefined when nothing changed. */
+  authorizationLoss(before, after) {
+    if (!evaluateTabAuthorization(before.tab, before.policy).ok) return void 0;
+    const next = evaluateTabAuthorization(after.tab, after.policy);
+    return next.ok ? void 0 : next.code;
+  }
+  /**
+   * Drop the mount and the grant of a tab that is no longer authorized, then ask Chrome to
+   * detach so no debugger session survives the revocation. Emitting `authorizationRevoked`
+   * is what closes live CDP sockets; the detach is best-effort on top of that.
+   */
+  revokeLostAuthorization(tabId, reason, wasMounted) {
+    const tab = this.tabs.get(tabId);
+    if (tab) tab.attached = false;
+    this.lastActivityAt.delete(tabId);
+    this.revokeTabAuthorization(tabId, reason);
+    this.emit("tabsChanged", this.getTabs());
+    this.emit("statusChanged", this.getStatus());
+    if (!wasMounted || !this.isExtensionConnected()) return;
+    void this.detachTab(tabId).catch(() => {
+    });
+  }
+  recheckPolicyTightening(previousPolicy) {
+    for (const tab of [...this.tabs.values()]) {
+      if (!tab.attached) continue;
+      const loss = this.authorizationLoss(
+        { tab, policy: previousPolicy },
+        { tab, policy: this.policy }
+      );
+      if (!loss) continue;
+      this.revokeLostAuthorization(tab.tabId, loss, true);
+    }
   }
   isExtensionConnected() {
     return this.ws !== null && this.ws.readyState === 1;
@@ -4035,11 +4168,10 @@ var ExtHub = class extends EventEmitter {
       pid: process.pid,
       extensionConnected: this.isExtensionConnected(),
       extensionId: this.extensionId,
-      authMode: this.authMode,
       tabCount: this.tabs.size,
       attachedTabIds,
-      blockedDomains: [...this.blockedDomains],
-      idleDetachMinutes: this.idleDetachMinutes
+      ...this.policy,
+      blockedDomains: [...this.policy.blockedDomains]
     };
   }
   getTabs() {
@@ -4095,11 +4227,18 @@ var ExtHub = class extends EventEmitter {
         this.ws = null;
         this.extensionId = void 0;
         this.stopHeartbeat();
+        const revokedTabIds = [...this.tabs.keys()];
         this.tabs.clear();
         this.lastActivityAt.clear();
         this.pendingAttaches.clear();
         this.tabCapTokens.clear();
         this.rejectAllPending("EXTENSION_DISCONNECTED", "Chrome extension disconnected");
+        for (const tabId of revokedTabIds) {
+          this.emit("authorizationRevoked", {
+            tabId,
+            reason: "EXTENSION_DISCONNECTED"
+          });
+        }
         this.emit("tabsChanged", this.getTabs());
         this.emit("statusChanged", this.getStatus());
       }
@@ -4156,29 +4295,39 @@ var ExtHub = class extends EventEmitter {
         if (msg.userAgent) {
           this.userAgent = msg.userAgent;
         }
-        this.authMode = msg.authMode;
-        this.blockedDomains = [...msg.blockedDomains];
-        this.idleDetachMinutes = msg.idleDetachMinutes;
-        this.emit("statusChanged", this.getStatus());
+        this.applyPolicy(msg);
         break;
       }
       case "settings.updated": {
-        this.authMode = msg.authMode;
-        this.blockedDomains = [...msg.blockedDomains];
-        this.idleDetachMinutes = msg.idleDetachMinutes;
-        this.emit("statusChanged", this.getStatus());
+        this.applyPolicy(msg);
         break;
       }
       case "tabs.sync": {
+        const losses = [];
+        for (const tab of msg.tabs) {
+          const prev = this.tabs.get(tab.tabId);
+          if (!prev) continue;
+          const reason = this.authorizationLoss(
+            { tab: prev, policy: this.policy },
+            { tab, policy: this.policy }
+          );
+          if (reason) {
+            losses.push({ tabId: tab.tabId, reason, wasMounted: prev.attached });
+          }
+        }
         this.tabs.clear();
         for (const tab of msg.tabs) {
-          this.tabs.set(tab.tabId, tab);
-          if (tab.attached && !this.lastActivityAt.has(tab.tabId)) {
-            this.lastActivityAt.set(tab.tabId, Date.now());
+          const current = evaluateTabAuthorization(tab, this.policy).ok ? tab : { ...tab, attached: false };
+          this.tabs.set(current.tabId, current);
+          if (current.attached && !this.lastActivityAt.has(current.tabId)) {
+            this.lastActivityAt.set(current.tabId, Date.now());
           }
         }
         this.emit("tabsChanged", this.getTabs());
         this.emit("statusChanged", this.getStatus());
+        for (const loss of losses) {
+          this.revokeLostAuthorization(loss.tabId, loss.reason, loss.wasMounted);
+        }
         break;
       }
       case "tab.updated": {
@@ -4188,11 +4337,23 @@ var ExtHub = class extends EventEmitter {
           openerTabId: msg.tab.openerTabId ?? prev?.openerTabId,
           lastActiveAt: msg.tab.active ? Date.now() : prev?.lastActiveAt
         };
+        const loss = prev ? this.authorizationLoss(
+          { tab: prev, policy: this.policy },
+          { tab: merged, policy: this.policy }
+        ) : void 0;
+        const wasMounted = prev?.attached ?? false;
+        if (!evaluateTabAuthorization(merged, this.policy).ok) {
+          merged.attached = false;
+        }
         this.tabs.set(merged.tabId, merged);
         if (!prev) {
           this.emit("tabCreated", merged);
         }
         this.emit("tabUpdated", merged);
+        if (loss) {
+          this.revokeLostAuthorization(merged.tabId, loss, wasMounted);
+          break;
+        }
         this.emit("tabsChanged", this.getTabs());
         if (prev?.attached !== merged.attached) {
           this.emit("statusChanged", this.getStatus());
@@ -4206,6 +4367,7 @@ var ExtHub = class extends EventEmitter {
         this.tabCapTokens.delete(msg.tabId);
         if (existed) {
           this.emit("tabRemoved", msg.tabId);
+          this.revokeTabAuthorization(msg.tabId, "TAB_NOT_FOUND");
           this.emit("tabsChanged", this.getTabs());
           this.emit("statusChanged", this.getStatus());
         }
@@ -4240,7 +4402,7 @@ var ExtHub = class extends EventEmitter {
           tab.attached = false;
         }
         this.lastActivityAt.delete(msg.tabId);
-        this.tabCapTokens.delete(msg.tabId);
+        this.revokeTabAuthorization(msg.tabId, "DEBUGGER_DETACHED");
         this.emit("debuggerDetached", { tabId: msg.tabId, reason: msg.reason });
         this.emit("tabsChanged", this.getTabs());
         this.emit("statusChanged", this.getStatus());
@@ -4296,27 +4458,24 @@ var ExtHub = class extends EventEmitter {
       }
     });
   }
-  assertTabAttachable(tabId) {
+  /**
+   * Single source of truth for "may this tab be driven right now": it exists, it is not
+   * restricted, and it passes the manual allowlist. Every CDP command and every mount goes
+   * through this, so policy drift cannot happen in two places.
+   */
+  assertTabOperable(tabId) {
     const tab = this.tabs.get(tabId);
     if (!tab) {
       throw new RelayRpcError("TAB_NOT_FOUND", `Chrome tab ${tabId} not found or already closed`);
     }
-    if (tab.restricted) {
-      throw new RelayRpcError(
-        "TAB_RESTRICTED",
-        `Chrome tab ${tabId} is restricted: ${tab.restrictedReason ?? tab.url}`
-      );
-    }
-    if (this.authMode === "manual-allowlist" && !tab.allowed) {
-      throw new RelayRpcError(
-        "TAB_NOT_ALLOWED",
-        `Chrome tab ${tabId} is not allowed in manual-allowlist mode. Enable it in the Chrome extension popup first.`
-      );
+    const authorization = evaluateTabAuthorization(tab, this.policy);
+    if (!authorization.ok) {
+      throw new RelayRpcError(authorization.code, authorization.message);
     }
     return tab;
   }
   async ensureAttached(tabId) {
-    const tab = this.assertTabAttachable(tabId);
+    const tab = this.assertTabOperable(tabId);
     this.touchTabActivity(tabId);
     if (tab.attached) {
       return toCdpTargetInfo(tab);
@@ -4349,15 +4508,19 @@ var ExtHub = class extends EventEmitter {
   async detachTab(tabId) {
     if (!this.isExtensionConnected()) return false;
     const res = await this.callExt("debugger.detach", { tabId });
+    this.markTabDetached(tabId, "DEBUGGER_DETACHED");
+    return res.detached;
+  }
+  /** Clear mount state, revoke the grant and notify live CDP clients in one place. */
+  markTabDetached(tabId, reason) {
     const tab = this.tabs.get(tabId);
     if (tab) {
       tab.attached = false;
     }
     this.lastActivityAt.delete(tabId);
-    this.tabCapTokens.delete(tabId);
+    this.revokeTabAuthorization(tabId, reason);
     this.emit("tabsChanged", this.getTabs());
     this.emit("statusChanged", this.getStatus());
-    return res.detached;
   }
   async detachAll() {
     const detached = [];
@@ -4402,11 +4565,28 @@ var ExtHub = class extends EventEmitter {
     this.emit("statusChanged", this.getStatus());
     return res.closed;
   }
+  runIdleMaintenance() {
+    this.reapExpiredCapGrants();
+    void this.reapIdleAttachedTabs();
+  }
+  /**
+   * Idle timer pass: an expired grant is a full revocation, not just a deleted token. The
+   * mount has to go with it, otherwise `POST /attach` would see `attached: true` and reuse
+   * the still-open `chrome.debugger` session instead of mounting the tab again.
+   */
+  reapExpiredCapGrants() {
+    const now = Date.now();
+    for (const [tabId, entry] of [...this.tabCapTokens]) {
+      if (entry.expiresAt > now) continue;
+      const wasMounted = this.tabs.get(tabId)?.attached ?? false;
+      this.revokeLostAuthorization(tabId, "CAP_EXPIRED", wasMounted);
+    }
+  }
   async reapIdleAttachedTabs() {
-    if (!this.isExtensionConnected() || this.idleDetachMinutes <= 0) {
+    if (!this.isExtensionConnected() || this.policy.idleDetachMinutes <= 0) {
       return;
     }
-    const maxIdleMs = this.idleDetachMinutes * 6e4;
+    const maxIdleMs = this.policy.idleDetachMinutes * 6e4;
     const now = Date.now();
     for (const tab of this.tabs.values()) {
       if (!tab.attached) continue;
@@ -4478,6 +4658,9 @@ var CdpRouter = class {
     extHub.on("tabRemoved", (tabId) => {
       this.handleTabRemoved(tabId);
     });
+    extHub.on("authorizationRevoked", (payload) => {
+      this.handleAuthorizationRevoked(payload.tabId, payload.reason);
+    });
   }
   handleConnection(ws, scope) {
     const client = {
@@ -4490,7 +4673,8 @@ var CdpRouter = class {
       rootSessionsByTab: /* @__PURE__ */ new Map(),
       sessionRoutes: /* @__PURE__ */ new Map(),
       childReverseMap: /* @__PURE__ */ new Map(),
-      heldTabRefs: /* @__PURE__ */ new Set()
+      heldTabRefs: /* @__PURE__ */ new Set(),
+      announcedTargets: /* @__PURE__ */ new Map()
     };
     this.clients.add(client);
     ws.on("message", (raw) => {
@@ -4512,6 +4696,7 @@ var CdpRouter = class {
     client.rootSessionsByTab.clear();
     client.sessionRoutes.clear();
     client.childReverseMap.clear();
+    client.announcedTargets.clear();
   }
   sendJson(ws, payload) {
     if (ws.readyState === 1) {
@@ -4533,12 +4718,12 @@ var CdpRouter = class {
     return client.scope.allowedTabIds.has(tabId);
   }
   getScopedTabs(client) {
-    const allTabs = this.extHub.getTabs();
+    const visibleTabs = this.extHub.getTabs().filter((t) => !t.restricted);
     if (client.scope.kind === "all") {
-      return allTabs.filter((t) => !t.restricted);
+      return visibleTabs;
     }
     const { primaryTabId, allowedTabIds } = client.scope;
-    const filtered = allTabs.filter((t) => allowedTabIds.has(t.tabId));
+    const filtered = visibleTabs.filter((t) => allowedTabIds.has(t.tabId));
     filtered.sort((a, b) => {
       if (a.tabId === primaryTabId) return -1;
       if (b.tabId === primaryTabId) return 1;
@@ -4599,6 +4784,10 @@ var CdpRouter = class {
       return;
     }
     try {
+      const targetTabId = this.resolveCommandTabId(client, msg);
+      if (targetTabId !== void 0) {
+        this.assertClientTabAccess(client, targetTabId);
+      }
       if (msg.sessionId) {
         await this.handleSessionCommand(client, msg);
       } else {
@@ -4608,7 +4797,46 @@ var CdpRouter = class {
       const message = err instanceof RelayRpcError ? `[${err.code}] ${err.message}` : err instanceof Error ? err.message : String(err);
       const isMethodNotFound = message.toLowerCase().includes("wasn't found");
       this.sendError(client.ws, msg.id, isMethodNotFound ? -32601 : -32e3, message, msg.sessionId);
+      if (err instanceof RelayRpcError && err.code === "UNAUTHORIZED") {
+        this.closeUnauthorized(client, "UNAUTHORIZED");
+      }
     }
+  }
+  /** Resolve the tab a message targets: session routes win, then the message's own target. */
+  resolveCommandTabId(client, msg) {
+    if (msg.sessionId) {
+      return client.sessionRoutes.get(msg.sessionId)?.tabId;
+    }
+    if (client.scope.kind === "tab") return client.scope.primaryTabId;
+    const targetId = msg.params?.targetId;
+    return typeof targetId === "string" ? parseTargetId(targetId) ?? void 0 : void 0;
+  }
+  /**
+   * Authorization gate applied to every client message before dispatch. A revoked grant, a
+   * restricted page or an out-of-scope tab can never reach the Chrome extension.
+   */
+  assertClientTabAccess(client, tabId) {
+    if (client.scope.kind === "all") {
+      this.extHub.assertTabOperable(tabId);
+      return;
+    }
+    if (!client.scope.allowedTabIds.has(tabId)) {
+      throw new RelayRpcError(
+        "TAB_NOT_ALLOWED",
+        `Chrome tab ${tabId} is outside this CDP client scope`
+      );
+    }
+    const primaryTabId = client.scope.primaryTabId;
+    if (!this.extHub.isTabCapTokenCurrent(client.scope.grantToken, primaryTabId)) {
+      throw new RelayRpcError(
+        "UNAUTHORIZED",
+        `Capability grant for Chrome tab ${primaryTabId} is no longer valid; re-attach the tab for a new grant`
+      );
+    }
+    if (client.scope.grantToken) {
+      this.extHub.renewTabCapToken(primaryTabId);
+    }
+    this.extHub.assertTabOperable(tabId);
   }
   async handleRootCommand(client, msg) {
     const params = msg.params ?? {};
@@ -4705,9 +4933,11 @@ var CdpRouter = class {
         client.discoverTargets = Boolean(params.discover);
         if (client.discoverTargets) {
           for (const tab of this.getScopedTabs(client)) {
+            const info = toCdpTargetInfo(tab);
+            client.announcedTargets.set(tab.tabId, JSON.stringify(info));
             this.sendJson(client.ws, {
               method: "Target.targetCreated",
-              params: { targetInfo: toCdpTargetInfo(tab) }
+              params: { targetInfo: info }
             });
           }
         }
@@ -4790,13 +5020,17 @@ var CdpRouter = class {
         return;
       }
       case "Target.createTarget": {
+        if (client.scope.kind === "tab") {
+          throw new RelayRpcError(
+            "TAB_NOT_ALLOWED",
+            "Creating Chrome tabs requires the global CDP scope (/cdp/<token>/all); a tab-scoped grant cannot widen itself"
+          );
+        }
         const url = typeof params.url === "string" ? params.url : "about:blank";
         const tab = await this.extHub.createTab(url, false);
-        if (client.scope.kind === "tab") {
-          client.scope.allowedTabIds.add(tab.tabId);
-        }
         const targetInfo = toCdpTargetInfo(tab);
         if (client.discoverTargets) {
+          client.announcedTargets.set(tab.tabId, JSON.stringify(targetInfo));
           this.sendJson(client.ws, {
             method: "Target.targetCreated",
             params: { targetInfo }
@@ -4824,7 +5058,13 @@ var CdpRouter = class {
       default: {
         if (client.scope.kind === "tab") {
           const tabId = client.scope.primaryTabId;
-          await this.extHub.ensureAttached(tabId);
+          const tab = this.extHub.assertTabOperable(tabId);
+          if (!tab.attached) {
+            throw new RelayRpcError(
+              "DEBUGGER_DETACHED",
+              `Chrome tab ${tabId} is no longer attached; re-attach it to obtain a new grant`
+            );
+          }
           this.holdTabRef(client, tabId);
           client.directPageMode = true;
           const result = await this.extHub.sendCdpCommand(tabId, msg.method, msg.params);
@@ -4933,63 +5173,130 @@ var CdpRouter = class {
       }
     }
   }
+  /**
+   * Drop every CDP session route this client holds for `tabId` and release its refcount.
+   * Returns the synthetic root sessionId so callers can emit `Target.detachedFromTarget`.
+   */
+  dropTabSessions(client, tabId) {
+    const rootSessionId = client.rootSessionsByTab.get(tabId);
+    if (rootSessionId) {
+      client.rootSessionsByTab.delete(tabId);
+      client.sessionRoutes.delete(rootSessionId);
+    }
+    for (const [key, childSid] of [...client.childReverseMap.entries()]) {
+      if (key.startsWith(`${tabId}:`)) {
+        client.childReverseMap.delete(key);
+        client.sessionRoutes.delete(childSid);
+      }
+    }
+    this.releaseTabRef(client, tabId);
+    return rootSessionId;
+  }
   handleExtensionDebuggerDetached(tabId, _reason) {
     for (const client of this.clients) {
-      const rootSessionId = client.rootSessionsByTab.get(tabId);
-      if (rootSessionId) {
-        client.rootSessionsByTab.delete(tabId);
-        client.sessionRoutes.delete(rootSessionId);
-        for (const [key, childSid] of [...client.childReverseMap.entries()]) {
-          if (key.startsWith(`${tabId}:`)) {
-            client.childReverseMap.delete(key);
-            client.sessionRoutes.delete(childSid);
-          }
+      const rootSessionId = this.dropTabSessions(client, tabId);
+      if (!rootSessionId) continue;
+      this.sendJson(client.ws, {
+        method: "Target.detachedFromTarget",
+        params: {
+          sessionId: rootSessionId,
+          targetId: toTargetId(tabId)
         }
-        this.releaseTabRef(client, tabId);
+      });
+    }
+  }
+  /**
+   * Single exit path for a socket that lost its authorization: 4403 plus the documented
+   * `Authorization revoked: <reason>` wording. The client leaves the routing set first, so
+   * nothing can be forwarded to it between the decision and the socket actually closing.
+   */
+  closeUnauthorized(client, reason) {
+    this.cleanupClient(client);
+    if (client.ws.readyState === 1) {
+      client.ws.close(4403, `Authorization revoked: ${reason}`);
+    }
+  }
+  /**
+   * The tab lost its authorization (detached, closed, restricted, grant expired, extension
+   * gone). Sessions riding on it are dropped, the tab leaves every tab-scoped scope, and the
+   * primary tab's socket is closed with 4403 because the whole connection was authorized for
+   * that tab. A revoked popup only shrinks the scope so the primary tab's session keeps working.
+   *
+   * Discovery routes a restricted tab through this same path, so a tab observed as forbidden
+   * can never stay inside a scope even if the revocation event itself were missed.
+   */
+  handleAuthorizationRevoked(tabId, reason) {
+    for (const client of [...this.clients]) {
+      client.announcedTargets.delete(tabId);
+      if (!this.isTabInScope(client, tabId)) continue;
+      const rootSessionId = this.dropTabSessions(client, tabId);
+      if (rootSessionId) {
         this.sendJson(client.ws, {
           method: "Target.detachedFromTarget",
-          params: {
-            sessionId: rootSessionId,
-            targetId: toTargetId(tabId)
-          }
+          params: { sessionId: rootSessionId, targetId: toTargetId(tabId) }
         });
+      }
+      if (client.scope.kind !== "tab") continue;
+      if (client.scope.primaryTabId === tabId) {
+        this.closeUnauthorized(client, reason);
+      } else {
+        client.scope.allowedTabIds.delete(tabId);
       }
     }
   }
   handleTabCreated(tab) {
-    const info = toCdpTargetInfo(tab);
-    for (const client of this.clients) {
-      if (client.scope.kind === "tab" && !client.scope.allowedTabIds.has(tab.tabId) && typeof tab.openerTabId === "number" && client.scope.allowedTabIds.has(tab.openerTabId)) {
-        client.scope.allowedTabIds.add(tab.tabId);
-      } else if (!this.isTabInScope(client, tab.tabId)) {
-        continue;
-      }
-      if (client.discoverTargets) {
-        this.sendJson(client.ws, {
-          method: "Target.targetCreated",
-          params: { targetInfo: info }
-        });
-      }
-      if (client.autoAttach && !tab.restricted && !client.rootSessionsByTab.has(tab.tabId)) {
-        void this.attachTabForClient(client, tab.tabId, true).catch(() => {
-        });
-      }
-    }
+    this.handleTabDiscovered(tab);
   }
   handleTabUpdated(tab) {
+    this.handleTabDiscovered(tab);
+  }
+  /**
+   * The only place a tab-scoped client gains a new tab: a popup opened by a tab that is
+   * already in scope. Restricted pages, tabs without a known opener and tabs that are
+   * already enrolled all fall through, so lifecycle events cannot widen the scope.
+   */
+  enrollPopupTarget(client, tab) {
+    if (client.scope.kind !== "tab") return false;
+    if (client.scope.allowedTabIds.has(tab.tabId)) return false;
+    if (tab.restricted) return false;
+    if (typeof tab.openerTabId !== "number") return false;
+    if (!client.scope.allowedTabIds.has(tab.openerTabId)) return false;
+    client.scope.allowedTabIds.add(tab.tabId);
+    return true;
+  }
+  /**
+   * Single discovery path for tabCreated and tabUpdated: enroll a popup if the rules allow
+   * it, announce it once, auto-attach it when the client asked for that, and report later
+   * changes as Target.targetInfoChanged.
+   */
+  handleTabDiscovered(tab) {
+    if (tab.restricted) {
+      this.handleAuthorizationRevoked(tab.tabId, "TAB_RESTRICTED");
+      return;
+    }
     const info = toCdpTargetInfo(tab);
+    const signature = JSON.stringify(info);
     for (const client of this.clients) {
-      if (client.scope.kind === "tab" && !client.scope.allowedTabIds.has(tab.tabId) && typeof tab.openerTabId === "number" && client.scope.allowedTabIds.has(tab.openerTabId)) {
-        client.scope.allowedTabIds.add(tab.tabId);
+      this.enrollPopupTarget(client, tab);
+      if (!this.isTabInScope(client, tab.tabId)) continue;
+      const announced = client.announcedTargets.get(tab.tabId);
+      if (announced === void 0) {
+        client.announcedTargets.set(tab.tabId, signature);
         if (client.discoverTargets) {
           this.sendJson(client.ws, {
             method: "Target.targetCreated",
             params: { targetInfo: info }
           });
         }
+        if (client.autoAttach && !client.rootSessionsByTab.has(tab.tabId)) {
+          void this.attachTabForClient(client, tab.tabId, true).catch(() => {
+          });
+        }
         continue;
       }
-      if (!client.discoverTargets || !this.isTabInScope(client, tab.tabId)) continue;
+      if (announced === signature) continue;
+      client.announcedTargets.set(tab.tabId, signature);
+      if (!client.discoverTargets) continue;
       this.sendJson(client.ws, {
         method: "Target.targetInfoChanged",
         params: { targetInfo: info }
@@ -4999,6 +5306,7 @@ var CdpRouter = class {
   handleTabRemoved(tabId) {
     const targetId = toTargetId(tabId);
     for (const client of this.clients) {
+      client.announcedTargets.delete(tabId);
       if (!this.isTabInScope(client, tabId)) continue;
       const rootSessionId = client.rootSessionsByTab.get(tabId);
       if (rootSessionId) {
@@ -5080,7 +5388,7 @@ function errorStatusCode(err) {
   return 500;
 }
 async function createRelayServer(options) {
-  const host = options.host ?? DEFAULT_RELAY_HOST;
+  const host = normalizeRelayHost(options.host);
   const requestedPort = options.port ?? DEFAULT_RELAY_PORT;
   const token = options.token;
   const startedAt = Date.now();
@@ -5330,10 +5638,12 @@ async function createRelayServer(options) {
         rejectUpgrade(socket, 401, auth.reason ?? "Unauthorized");
         return;
       }
+      const presentedToken = pathToken ?? extractBearerToken(req) ?? url.searchParams.get("token") ?? void 0;
       const scope = {
         kind: "tab",
         primaryTabId: tabId,
-        allowedTabIds: /* @__PURE__ */ new Set([tabId])
+        allowedTabIds: /* @__PURE__ */ new Set([tabId]),
+        grantToken: isCapabilityToken(presentedToken) ? presentedToken : void 0
       };
       wss.handleUpgrade(req, socket, head, (ws) => {
         cdpRouter.handleConnection(ws, scope);

@@ -5,6 +5,32 @@ var DEFAULT_IDLE_DETACH_MINUTES = 10;
 var DEFAULT_CAP_TOKEN_TTL_MS = 30 * 60 * 1e3;
 var PROTOCOL_VERSION = "0.2.0";
 
+// ../protocol/dist/authorization.js
+function normalizeAuthorizationPolicy(raw) {
+  return {
+    authMode: raw?.authMode === "manual-allowlist" ? "manual-allowlist" : "on-demand",
+    blockedDomains: Array.isArray(raw?.blockedDomains) ? raw.blockedDomains.map((domain) => String(domain).trim()).filter(Boolean) : [],
+    idleDetachMinutes: typeof raw?.idleDetachMinutes === "number" && raw.idleDetachMinutes >= 0 ? raw.idleDetachMinutes : DEFAULT_IDLE_DETACH_MINUTES
+  };
+}
+function evaluateTabAuthorization(tab, policy) {
+  if (tab.restricted) {
+    return {
+      ok: false,
+      code: "TAB_RESTRICTED",
+      message: `Chrome tab ${tab.tabId} is restricted: ${tab.restrictedReason ?? tab.url}`
+    };
+  }
+  if (policy.authMode === "manual-allowlist" && !tab.allowed) {
+    return {
+      ok: false,
+      code: "TAB_NOT_ALLOWED",
+      message: `Chrome tab ${tab.tabId} is not allowed in manual-allowlist mode; allow it in the Chrome extension popup first`
+    };
+  }
+  return { ok: true };
+}
+
 // ../protocol/dist/token-parser.js
 var RESTRICTED_SCHEMES = [
   "chrome:",
@@ -77,9 +103,7 @@ async function loadSettings() {
     port: typeof raw.port === "number" && Number.isInteger(raw.port) && raw.port > 0 && raw.port <= 65535 ? raw.port : DEFAULT_SETTINGS.port,
     token: typeof raw.token === "string" ? raw.token.trim() : DEFAULT_SETTINGS.token,
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_SETTINGS.enabled,
-    authMode: raw.authMode === "manual-allowlist" ? "manual-allowlist" : "on-demand",
-    blockedDomains: Array.isArray(raw.blockedDomains) ? raw.blockedDomains.map((d) => String(d).trim()).filter(Boolean) : [],
-    idleDetachMinutes: typeof raw.idleDetachMinutes === "number" && raw.idleDetachMinutes >= 0 ? raw.idleDetachMinutes : DEFAULT_SETTINGS.idleDetachMinutes
+    ...normalizeAuthorizationPolicy(raw)
   };
 }
 async function saveSettings(settings2) {
@@ -366,7 +390,7 @@ function classifyError(err, fallback = "CDP_ERROR") {
       message: "Debugger is not attached to this tab."
     };
   }
-  if (lower.includes("no tab with given id") || lower.includes("tab not found")) {
+  if (lower.includes("no tab with given id") || lower.includes("no tab with id") || lower.includes("tab not found")) {
     return {
       code: "TAB_NOT_FOUND",
       message
@@ -386,16 +410,9 @@ async function attachTab(tabId) {
   if (!info) {
     throw Object.assign(new Error(`Tab ${tabId} not found`), { errorCode: "TAB_NOT_FOUND" });
   }
-  if (info.restricted) {
-    throw Object.assign(new Error(`Tab ${tabId} is restricted: ${info.restrictedReason ?? info.url}`), {
-      errorCode: "TAB_RESTRICTED"
-    });
-  }
-  if (settings.authMode === "manual-allowlist" && !allowedTabIds.has(tabId)) {
-    throw Object.assign(
-      new Error(`Tab ${tabId} is not authorized in manual-allowlist mode`),
-      { errorCode: "TAB_NOT_ALLOWED" }
-    );
+  const authorization = evaluateTabAuthorization(info, settings);
+  if (!authorization.ok) {
+    throw Object.assign(new Error(authorization.message), { errorCode: authorization.code });
   }
   const targets = await chrome.debugger.getTargets();
   const existing = targets.find((t) => t.tabId === tabId && t.attached);
@@ -456,6 +473,20 @@ async function handleRpcRequest(req) {
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : void 0;
         const method = String(params.method);
         const cmdParams = params.params && typeof params.params === "object" ? params.params : void 0;
+        const liveTab = await chrome.tabs.get(tabId);
+        const liveInfo = chromeTabToTabInfo(liveTab);
+        if (!liveInfo) {
+          throw Object.assign(new Error(`Tab ${tabId} not found`), {
+            errorCode: "TAB_NOT_FOUND"
+          });
+        }
+        const authorization = evaluateTabAuthorization(liveInfo, settings);
+        if (!authorization.ok) {
+          await detachTab(tabId);
+          throw Object.assign(new Error(authorization.message), {
+            errorCode: authorization.code
+          });
+        }
         const target = sessionId ? { tabId, sessionId } : { tabId };
         try {
           result = await chrome.debugger.sendCommand(target, method, cmdParams) ?? {};
@@ -477,11 +508,6 @@ async function handleRpcRequest(req) {
         const info = chromeTabToTabInfo(created);
         if (!info) {
           throw new Error("Failed to create Chrome tab");
-        }
-        if (settings.authMode === "manual-allowlist") {
-          allowedTabIds.add(info.tabId);
-          info.allowed = true;
-          await persistSession();
         }
         result = info;
         break;
