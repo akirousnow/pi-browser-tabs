@@ -622,28 +622,17 @@ export class ExtHub extends EventEmitter {
     if (!tab) {
       throw new RelayRpcError("TAB_NOT_FOUND", `Chrome tab ${tabId} not found or already closed`);
     }
-    if (tab.restricted) {
-      throw new RelayRpcError(
-        "TAB_RESTRICTED",
-        `Chrome tab ${tabId} is restricted: ${tab.restrictedReason ?? tab.url}`,
-      );
-    }
-    if (this.policy.authMode === "manual-allowlist" && !tab.allowed) {
-      throw new RelayRpcError(
-        "TAB_NOT_ALLOWED",
-        `Chrome tab ${tabId} is not allowed in manual-allowlist mode. Enable it in the Chrome extension popup first.`,
-      );
+    // The decision itself lives in the shared policy so the Relay and the Chrome extension
+    // cannot drift apart; this method only maps the failure onto the Relay's error channel.
+    const authorization = evaluateTabAuthorization(tab, this.policy);
+    if (!authorization.ok) {
+      throw new RelayRpcError(authorization.code, authorization.message);
     }
     return tab;
   }
 
-  /** Mounting a tab requires the same authorization as driving it. */
-  assertTabAttachable(tabId: number): TabInfo {
-    return this.assertTabOperable(tabId);
-  }
-
   async ensureAttached(tabId: number): Promise<CdpTargetInfo> {
-    const tab = this.assertTabAttachable(tabId);
+    const tab = this.assertTabOperable(tabId);
     this.touchTabActivity(tabId);
 
     if (tab.attached) {

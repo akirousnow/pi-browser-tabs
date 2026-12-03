@@ -1,5 +1,6 @@
 import {
   buildAgentBrowserPrefix,
+  evaluateTabAuthorization,
   isCapabilityToken,
   parseTabMentions,
   type TabInfo,
@@ -102,17 +103,12 @@ export async function resolvePromptBrowserContext(
     }
     seenTabIds.add(tab.tabId);
 
-    if (tab.restricted) {
-      const error = `Chrome tab #${tab.tabId} (${tab.url}) is restricted: ${tab.restrictedReason ?? "browser policy"}.`;
-      warnings.push(error);
-      resolved.push({ mention, tab, attached: false, error });
-      continue;
-    }
-
-    if (status.authMode === "manual-allowlist" && !tab.allowed) {
-      const error = `Chrome tab #${tab.tabId} is not allowed in manual-allowlist mode. Enable it in the Chrome extension popup first.`;
-      warnings.push(error);
-      resolved.push({ mention, tab, attached: false, error });
+    // Pre-flight through the shared policy: this gate must never authorize a tab the Relay
+    // would refuse, or refuse one it would accept.
+    const authorization = evaluateTabAuthorization(tab, { authMode: status.authMode });
+    if (!authorization.ok) {
+      warnings.push(authorization.message);
+      resolved.push({ mention, tab, attached: false, error: authorization.message });
       continue;
     }
 
