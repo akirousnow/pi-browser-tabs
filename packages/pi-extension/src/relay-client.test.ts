@@ -79,6 +79,30 @@ describe("RelayClient.attachTab capability enforcement", () => {
     expect(res.error).toMatch(/capability token/);
   });
 
+  it("lets only the newest start drive the event stream", async () => {
+    const relayClient = createClient();
+    const gates: Array<(ok: boolean) => void> = [];
+    vi.spyOn(relayClient, "ensureRelayRunning").mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          gates.push(resolve);
+        }),
+    );
+    const connectSpy = vi.spyOn(relayClient, "connectEventStream").mockImplementation(() => {});
+
+    const staleStart = relayClient.start();
+    relayClient.dispose();
+    const currentStart = relayClient.start();
+
+    gates[1]!(false);
+    await expect(currentStart).resolves.toBe(false);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+
+    gates[0]!(true);
+    await expect(staleStart).resolves.toBe(false);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("accepts a per-tab capability token response", async () => {
     const relayClient = createClient();
     stubAttachResponse({

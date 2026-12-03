@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -11,9 +12,9 @@ import { createBrowserStatusController } from "./status-ui.js";
 
 const AGENT_BROWSER_NEG_CACHE_MS = 30_000;
 
-function cleanupAgentBrowserSession(tabId: number): void {
+function spawnAgentBrowserSessionClose(sessionName: string): void {
   try {
-    const child = spawn("agent-browser", ["--session", buildSessionName(tabId), "close"], {
+    const child = spawn("agent-browser", ["--session", sessionName, "close"], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -25,11 +26,28 @@ function cleanupAgentBrowserSession(tabId: number): void {
   }
 }
 
-export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
+export interface PiBrowserTabsDeps {
+  /** Injected relay client. Production uses a real {@link RelayClient}. */
+  relayClient?: RelayClient;
+  /** Closes an `agent-browser` session by name. Production spawns the CLI. */
+  closeAgentBrowserSession?: (sessionName: string) => void;
+}
+
+export default function piBrowserTabsExtension(pi: ExtensionAPI, deps?: PiBrowserTabsDeps): void {
+  // One random key per Pi session: two Pi sessions driving the same Chrome tab must never share an
+  // `agent-browser` session, otherwise one closing its bridge kills the other's live session.
+  const sessionKey = crypto.randomBytes(4).toString("hex");
+  const closeAgentBrowserSession = deps?.closeAgentBrowserSession ?? spawnAgentBrowserSessionClose;
+  const cleanupAgentBrowserSession = (tabId: number): void => {
+    closeAgentBrowserSession(buildSessionName(tabId, sessionKey));
+  };
+
   let activeCtx: ExtensionContext | null = null;
   let enabled = false;
   let sessionBound = false;
-  let enableInFlight: Promise<boolean> | null = null;
+  /** Bumped on every enable/disable/shutdown so stale async flows can detect they lost ownership. */
+  let generation = 0;
+  let enableInFlight: { generation: number; promise: Promise<boolean> } | null = null;
   let agentBrowserCheckCache: { installed: boolean; version?: string; checkedAt: number } | null =
     null;
   const tabMruMap = new Map<number, number>();
@@ -74,26 +92,28 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
 
   let statusUi: ReturnType<typeof createBrowserStatusController>;
 
-  const relayClient = new RelayClient({
-    listeners: {
-      onStatusChange: (status, reachable) => {
-        if (enabled) {
-          statusUi.update(status, reachable);
-        }
+  const relayClient =
+    deps?.relayClient ??
+    new RelayClient({
+      listeners: {
+        onStatusChange: (status, reachable) => {
+          if (enabled) {
+            statusUi.update(status, reachable);
+          }
+        },
+        onTabRemoved: (tabId) => {
+          tabMruMap.delete(tabId);
+          if (usedSessionTabIds.delete(tabId)) {
+            cleanupAgentBrowserSession(tabId);
+          }
+        },
+        onDebuggerDetached: (tabId, reason) => {
+          if (enabled && activeCtx?.hasUI && reason !== "canceled_by_user") {
+            activeCtx.ui.notify(`Chrome Tab #${tabId} 调试连接已断开 (${reason})`, "info");
+          }
+        },
       },
-      onTabRemoved: (tabId) => {
-        tabMruMap.delete(tabId);
-        if (usedSessionTabIds.delete(tabId)) {
-          cleanupAgentBrowserSession(tabId);
-        }
-      },
-      onDebuggerDetached: (tabId, reason) => {
-        if (enabled && activeCtx?.hasUI && reason !== "canceled_by_user") {
-          activeCtx.ui.notify(`Chrome Tab #${tabId} 调试连接已断开 (${reason})`, "info");
-        }
-      },
-    },
-  });
+    });
 
   const uiConfigPath = path.join(path.dirname(relayClient.getConfigPath()), "ui.json");
   statusUi = createBrowserStatusController(pi, uiConfigPath, { enabled: false });
@@ -111,33 +131,36 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
         statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
         return relayClient.isRelayReachable();
       }
-      if (enableInFlight) {
-        return enableInFlight;
+      const pending = enableInFlight;
+      if (pending) {
+        return pending.promise;
       }
 
       enabled = true;
+      const my = ++generation;
       statusUi.setEnabled(true);
       statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
 
-      let run: Promise<boolean> | null = null;
-      run = (async () => {
+      const promise = (async () => {
         try {
           const reachable = await relayClient.start();
-          if (!enabled) {
+          // A newer enable/disable owns the session now: never touch UI or state on its behalf.
+          if (!enabled || my !== generation) {
             return false;
           }
           statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
           return reachable;
         } finally {
-          if (enableInFlight === run) {
+          if (enableInFlight?.generation === my) {
             enableInFlight = null;
           }
         }
       })();
-      enableInFlight = run;
-      return run;
+      enableInFlight = { generation: my, promise };
+      return promise;
     },
     disable: (): void => {
+      generation += 1;
       enabled = false;
       enableInFlight = null;
       cleanupUsedAgentBrowserSessions();
@@ -184,6 +207,7 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
     const result = await resolvePromptBrowserContext(event.prompt, relayClient, {
       agentBrowserInstalled: ab.installed,
       onTabReferenced: markTabUsed,
+      sessionKey,
     });
 
     if (!result.hasMentions || !result.contextText) {
@@ -228,16 +252,21 @@ export default function piBrowserTabsExtension(pi: ExtensionAPI): void {
     const tabIds = extractTabIdsFromCommand(command);
     if (tabIds.length === 0) return;
 
+    const my = generation;
     const status = relayClient.getStatus();
     if (status?.extensionConnected && status.authMode === "on-demand") {
       for (const tabId of tabIds) {
-        markTabUsed(tabId);
         await relayClient.attachTab(tabId).catch(() => {});
+        // Off/on during the attach means this flow no longer owns the session: do not register the
+        // tab as used, or a later /browser off would close a session it never opened.
+        if (!enabled || my !== generation) return;
+        markTabUsed(tabId);
       }
     }
   });
 
   pi.on("session_shutdown", async () => {
+    generation += 1;
     enabled = false;
     enableInFlight = null;
     sessionBound = false;

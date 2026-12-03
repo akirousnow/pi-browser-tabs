@@ -26,10 +26,10 @@
 - **上下文引导与生命周期兜底**：
   - 自动检测 `agent-browser` 安装状态，向模型注入每 Tab 独立命令前缀、无障碍快照（`snapshot -i`）与截图读图建议。
   - 监听 `bash`/`powershell` 工具调用，若模型动态引用其他 Tab（`/cdp/.../tab/<id>`），在按需模式下自动补齐挂载。
-  - Tab 关闭或 Pi 会话退出时自动关闭对应 `agent-browser` session（`pi-tab-<tabId>`），防止孤儿进程残留。
+  - Tab 关闭或 Pi 会话退出时只关闭**本 Pi 会话**对应的 `agent-browser` session（`pi-tab-<sessionKey>-<tabId>`，`sessionKey` 每个 Pi 会话随机生成）：多个 Pi 会话共用同一 Tab 时各自清理、互不影响，防止孤儿进程残留。
 
 ### 高可靠桥接与低干扰终端体验
-- **默认关闭、按需启用**：Pi 启动时默认不开启浏览器桥接（不拉起 Relay、不显示状态指示、不触发 `$` 补全与上下文注入），在当前会话输入 `/browser`（或 `/browser on`）后才开启，随时可通过 `/browser off` 关闭。
+- **默认关闭、按需启用**：Pi 启动时默认不开启浏览器桥接（不拉起 Relay、不显示状态指示、不触发 `$` 补全与上下文注入），在当前会话输入 `/browser`（或 `/browser on`）后才开启，随时可通过 `/browser off` 关闭。快速反复关闭再开启时，只有最新一轮启用流程能更新状态与连接。
 - **MV3 保活与秒级恢复**：结合 `chrome.alarms` 保活、标签页事件驱动重连、指数退避与 `chrome.storage.session` 状态恢复，重连后自动与 `chrome.debugger.getTargets()` 对账；工具栏徽章实时展示 `CFG` / `OFF` / `ON` / 已挂载数。
 - **共享守护进程与热升级**：多 Pi 实例共享同一个本地 Relay，开启时自动拉起；检测到协议版本变更时通过 `POST /api/shutdown` 自动热重启替换旧 Relay。
 - **一键剪贴板配对**：`/browser token` 与 `/browser rotate-token` 跨平台自动复制 Token 到剪贴板，Popup 支持「粘贴并连接」一键提取 Token 与端口完成配对。
