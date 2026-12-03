@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildAgentBrowserPrefix,
   buildScopedCdpUrl,
+  buildSessionName,
   extractDollarCompletionToken,
   extractTabIdsFromCommand,
   formatTabSlug,
@@ -84,6 +85,17 @@ describe("command helpers", () => {
     expect(url).toBe("ws://127.0.0.1:19222/cdp/abc_123-XYZ/tab/42");
     const prefix = buildAgentBrowserPrefix("127.0.0.1", 19222, "abc_123-XYZ", 42);
     expect(prefix).toBe("agent-browser --cdp ws://127.0.0.1:19222/cdp/abc_123-XYZ/tab/42 --session pi-tab-42");
+    expect(extractTabIdsFromCommand(`${prefix} snapshot -i`)).toEqual([42]);
+  });
+
+  it("scopes the agent-browser session name per Pi session when a session key is given", () => {
+    expect(buildSessionName(42)).toBe("pi-tab-42");
+    expect(buildSessionName(42, "ab12cd34")).toBe("pi-tab-ab12cd34-42");
+
+    const prefix = buildAgentBrowserPrefix("127.0.0.1", 19222, "abc_123-XYZ", 42, "ab12cd34");
+    expect(prefix).toBe(
+      "agent-browser --cdp ws://127.0.0.1:19222/cdp/abc_123-XYZ/tab/42 --session pi-tab-ab12cd34-42",
+    );
     expect(extractTabIdsFromCommand(`${prefix} snapshot -i`)).toEqual([42]);
   });
 });
