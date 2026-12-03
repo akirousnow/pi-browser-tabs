@@ -1,5 +1,6 @@
 import {
   PROTOCOL_VERSION,
+  evaluateTabAuthorization,
   isUrlRestricted,
   type CdpTargetInfo,
   type ErrorCode,
@@ -316,7 +317,11 @@ function classifyError(err: unknown, fallback: ErrorCode = "CDP_ERROR"): {
       message: "Debugger is not attached to this tab.",
     };
   }
-  if (lower.includes("no tab with given id") || lower.includes("tab not found")) {
+  if (
+    lower.includes("no tab with given id") ||
+    lower.includes("no tab with id") ||
+    lower.includes("tab not found")
+  ) {
     return {
       code: "TAB_NOT_FOUND",
       message,
@@ -422,6 +427,24 @@ async function handleRpcRequest(req: RelayToExtRpcRequest): Promise<void> {
           params.params && typeof params.params === "object"
             ? (params.params as Record<string, unknown>)
             : undefined;
+
+        // Authorization is re-checked on every forwarded command: the page may have
+        // navigated into the blocklist, or the user may have tightened the policy, since
+        // the tab was mounted. Dropping the mount keeps the relay's grant in sync.
+        const liveTab = await chrome.tabs.get(tabId);
+        const liveInfo = chromeTabToTabInfo(liveTab);
+        if (!liveInfo) {
+          throw Object.assign(new Error(`Tab ${tabId} not found`), {
+            errorCode: "TAB_NOT_FOUND" as ErrorCode,
+          });
+        }
+        const authorization = evaluateTabAuthorization(liveInfo, settings);
+        if (!authorization.ok) {
+          await detachTab(tabId);
+          throw Object.assign(new Error(authorization.message), {
+            errorCode: authorization.code as ErrorCode,
+          });
+        }
 
         const target: chrome.debugger.DebuggerSession = sessionId
           ? { tabId, sessionId }
