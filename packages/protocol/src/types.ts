@@ -47,18 +47,25 @@ export interface CdpTargetInfo {
   browserContextId?: string;
 }
 
-export interface RelayStatus {
+/**
+ * Authorization policy shared by the extension handshake, settings updates, `RelayStatus`
+ * and the extension's persisted settings. Declare new policy fields here only.
+ */
+export interface AuthorizationPolicy {
+  authMode: AuthMode;
+  blockedDomains: string[];
+  idleDetachMinutes: number;
+}
+
+export interface RelayStatus extends AuthorizationPolicy {
   version: string;
   host: string;
   port: number;
   pid: number;
   extensionConnected: boolean;
   extensionId?: string;
-  authMode: AuthMode;
   tabCount: number;
   attachedTabIds: number[];
-  blockedDomains: string[];
-  idleDetachMinutes: number;
 }
 
 export interface RelayConfigFile {
@@ -92,15 +99,12 @@ export interface RelayToExtRpcRequest {
 
 export type RelayToExtMessage = RelayToExtPing | RelayToExtRpcRequest;
 
-export interface ExtToRelayHello {
+export interface ExtToRelayHello extends AuthorizationPolicy {
   type: "hello";
   extensionId: string;
   version: string;
   userAgent?: string;
   browserProduct?: string;
-  authMode: AuthMode;
-  blockedDomains: string[];
-  idleDetachMinutes: number;
 }
 
 export interface ExtToRelayTabsSync {
@@ -138,11 +142,8 @@ export interface ExtToRelayDebuggerDetached {
   reason: string;
 }
 
-export interface ExtToRelaySettingsUpdated {
+export interface ExtToRelaySettingsUpdated extends AuthorizationPolicy {
   type: "settings.updated";
-  authMode: AuthMode;
-  blockedDomains: string[];
-  idleDetachMinutes: number;
 }
 
 export interface ExtToRelayRpcSuccess {
