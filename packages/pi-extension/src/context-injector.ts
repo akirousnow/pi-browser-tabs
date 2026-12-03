@@ -1,7 +1,7 @@
 import {
   buildAgentBrowserPrefix,
+  isCapabilityToken,
   parseTabMentions,
-  type RelayConfigFile,
   type TabInfo,
   type TabMention,
 } from "@pi-browser-tabs/protocol";
@@ -46,7 +46,6 @@ export async function resolvePromptBrowserContext(
       warnings,
       contextText: formatBrowserContextMessage(
         mentions.map((mention) => ({ mention, attached: false, error: errMsg })),
-        relayClient.getConfig(),
         options,
       ),
     };
@@ -71,7 +70,7 @@ export async function resolvePromptBrowserContext(
       hasMentions: true,
       resolved,
       warnings,
-      contextText: formatBrowserContextMessage(resolved, relayClient.getConfig(), options),
+      contextText: formatBrowserContextMessage(resolved, options),
     };
   }
 
@@ -124,8 +123,17 @@ export async function resolvePromptBrowserContext(
       continue;
     }
 
-    // Prefer short-lived per-tab capability token so the master relay token never leaks into LLM/shell history.
-    const scopedToken = attachRes.cdpToken ?? config.token;
+    // Only a short-lived per-tab capability token may reach the model: the master relay token
+    // must never leak into LLM context or shell history, so a missing cap means "unavailable".
+    const scopedToken = attachRes.cdpToken;
+    if (!isCapabilityToken(scopedToken)) {
+      const error =
+        "[UNAUTHORIZED] Relay did not return a per-tab capability token; refusing to use the master relay token.";
+      warnings.push(`Tab #${tab.tabId}: ${error}`);
+      resolved.push({ mention, tab, attached: false, error });
+      continue;
+    }
+
     options?.onTabReferenced?.(tab.tabId);
 
     resolved.push({
@@ -140,13 +148,12 @@ export async function resolvePromptBrowserContext(
     hasMentions: true,
     resolved,
     warnings,
-    contextText: formatBrowserContextMessage(resolved, config, options),
+    contextText: formatBrowserContextMessage(resolved, options),
   };
 }
 
 export function formatBrowserContextMessage(
   resolved: ResolvedTabMention[],
-  config: RelayConfigFile,
   options?: { agentBrowserInstalled?: boolean },
 ): string {
   const lines: string[] = [

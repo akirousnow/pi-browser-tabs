@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import {
   PROTOCOL_VERSION,
+  isCapabilityToken,
   type RelayClientEvent,
   type RelayConfigFile,
   type RelayStatus,
@@ -16,15 +17,22 @@ import {
   rotateRelayToken,
 } from "@pi-browser-tabs/relay-server";
 
-export interface RelayAttachResponse {
-  ok: boolean;
+export interface RelayAttachSuccess {
+  ok: true;
   tab?: TabInfo;
-  cdpToken?: string;
-  cdpTokenExpiresAt?: number;
-  cdpUrl?: string;
-  errorCode?: string;
-  error?: string;
+  /** Short-lived per-tab capability token (`cap_`). Never the master relay token. */
+  cdpToken: string;
+  cdpTokenExpiresAt: number;
+  cdpUrl: string;
 }
+
+export interface RelayAttachFailure {
+  ok: false;
+  errorCode: string;
+  error: string;
+}
+
+export type RelayAttachResponse = RelayAttachSuccess | RelayAttachFailure;
 
 export interface RelayHealthInfo {
   ok: boolean;
@@ -395,8 +403,29 @@ export class RelayClient {
 
   async attachTab(tabId: number): Promise<RelayAttachResponse> {
     try {
-      const res = await this.apiRequest<RelayAttachResponse>("POST", `/api/tabs/${tabId}/attach`);
-      return { ...res, ok: true };
+      const res = await this.apiRequest<Partial<RelayAttachSuccess>>(
+        "POST",
+        `/api/tabs/${tabId}/attach`,
+      );
+      // A scoped session is only authorized by the per-tab capability token. Never fall back to
+      // the master relay token: a response without one means the relay cannot be trusted here
+      // (version mismatch or a broken relay), and the caller must treat the tab as unavailable.
+      if (!isCapabilityToken(res.cdpToken)) {
+        return {
+          ok: false,
+          errorCode: "UNAUTHORIZED",
+          error:
+            "Relay did not return a per-tab capability token; refusing to fall back to the master relay token.",
+        };
+      }
+      return {
+        ok: true,
+        tab: res.tab,
+        cdpToken: res.cdpToken,
+        cdpTokenExpiresAt:
+          typeof res.cdpTokenExpiresAt === "number" ? res.cdpTokenExpiresAt : 0,
+        cdpUrl: typeof res.cdpUrl === "string" ? res.cdpUrl : "",
+      };
     } catch (err) {
       const errorCode = (err as { errorCode?: string })?.errorCode ?? "INTERNAL_ERROR";
       const error = err instanceof Error ? err.message : String(err);

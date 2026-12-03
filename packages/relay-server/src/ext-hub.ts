@@ -2,10 +2,11 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { WebSocket } from "ws";
 import {
+  CAP_TOKEN_PREFIX,
   DEFAULT_CAP_TOKEN_TTL_MS,
-  DEFAULT_IDLE_DETACH_MINUTES,
   PROTOCOL_VERSION,
-  type AuthMode,
+  normalizeAuthorizationPolicy,
+  type AuthorizationPolicy,
   type CdpTargetInfo,
   type ErrorCode,
   type ExtRpcMethod,
@@ -62,9 +63,7 @@ export class ExtHub extends EventEmitter {
   private extensionId: string | undefined;
   private browserProduct = FALLBACK_BROWSER_PRODUCT;
   private userAgent = FALLBACK_USER_AGENT;
-  private authMode: AuthMode = "on-demand";
-  private blockedDomains: string[] = [];
-  private idleDetachMinutes = DEFAULT_IDLE_DETACH_MINUTES;
+  private policy: AuthorizationPolicy = normalizeAuthorizationPolicy(undefined);
 
   private readonly tabs = new Map<number, TabInfo>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
@@ -120,7 +119,7 @@ export class ExtHub extends EventEmitter {
       existing.expiresAt = now + this.capTokenTtlMs;
       return { token: existing.token, expiresAt: existing.expiresAt };
     }
-    const token = `cap_${crypto.randomBytes(18).toString("base64url")}`;
+    const token = `${CAP_TOKEN_PREFIX}${crypto.randomBytes(18).toString("base64url")}`;
     const expiresAt = now + this.capTokenTtlMs;
     this.tabCapTokens.set(tabId, { token, expiresAt });
     return { token, expiresAt };
@@ -149,6 +148,11 @@ export class ExtHub extends EventEmitter {
     this.port = port;
   }
 
+  private applyPolicy(raw: Partial<AuthorizationPolicy>): void {
+    this.policy = normalizeAuthorizationPolicy(raw);
+    this.emit("statusChanged", this.getStatus());
+  }
+
   isExtensionConnected(): boolean {
     return this.ws !== null && this.ws.readyState === 1;
   }
@@ -165,11 +169,10 @@ export class ExtHub extends EventEmitter {
       pid: process.pid,
       extensionConnected: this.isExtensionConnected(),
       extensionId: this.extensionId,
-      authMode: this.authMode,
       tabCount: this.tabs.size,
       attachedTabIds,
-      blockedDomains: [...this.blockedDomains],
-      idleDetachMinutes: this.idleDetachMinutes,
+      ...this.policy,
+      blockedDomains: [...this.policy.blockedDomains],
     };
   }
 
@@ -307,17 +310,11 @@ export class ExtHub extends EventEmitter {
         if (msg.userAgent) {
           this.userAgent = msg.userAgent;
         }
-        this.authMode = msg.authMode;
-        this.blockedDomains = [...msg.blockedDomains];
-        this.idleDetachMinutes = msg.idleDetachMinutes;
-        this.emit("statusChanged", this.getStatus());
+        this.applyPolicy(msg);
         break;
       }
       case "settings.updated": {
-        this.authMode = msg.authMode;
-        this.blockedDomains = [...msg.blockedDomains];
-        this.idleDetachMinutes = msg.idleDetachMinutes;
-        this.emit("statusChanged", this.getStatus());
+        this.applyPolicy(msg);
         break;
       }
       case "tabs.sync": {
@@ -470,7 +467,7 @@ export class ExtHub extends EventEmitter {
         `Chrome tab ${tabId} is restricted: ${tab.restrictedReason ?? tab.url}`,
       );
     }
-    if (this.authMode === "manual-allowlist" && !tab.allowed) {
+    if (this.policy.authMode === "manual-allowlist" && !tab.allowed) {
       throw new RelayRpcError(
         "TAB_NOT_ALLOWED",
         `Chrome tab ${tabId} is not allowed in manual-allowlist mode. Enable it in the Chrome extension popup first.`,
@@ -584,10 +581,10 @@ export class ExtHub extends EventEmitter {
   }
 
   private async reapIdleAttachedTabs(): Promise<void> {
-    if (!this.isExtensionConnected() || this.idleDetachMinutes <= 0) {
+    if (!this.isExtensionConnected() || this.policy.idleDetachMinutes <= 0) {
       return;
     }
-    const maxIdleMs = this.idleDetachMinutes * 60_000;
+    const maxIdleMs = this.policy.idleDetachMinutes * 60_000;
     const now = Date.now();
     for (const tab of this.tabs.values()) {
       if (!tab.attached) continue;

@@ -11,8 +11,8 @@
 - **防误触机制**：自动跳过全大写环境变量（`$HOME`、`$PATH`、`${FOO}`）、已完成补全的 `$tab:<id>(...)`、转义写法 `\$tab:...` 以及无匹配项（如价格 `$100`）。
 
 ### 单 Tab 作用域隔离与多层安全防护
-- **短期能力 Token（Capability Token）**：为每个 Tab 签发独立 `cap_` 短期 Token（30 分钟滑动续期，断开挂载或关闭 Tab 时立即吊销），作用域严格限定在单个 Tab 内；主 Relay Token 永不进入模型上下文与 Shell 历史，且 URL 采用无转义 `base64url` 编码。
-- **本地监听与 CSWSH 防御**：Relay 仅绑定 `127.0.0.1`，Token 校验使用恒定时间比较（`timingSafeEqual`），严格拦截跨站网页 `Origin` 请求，配置文件以 `0600` 权限原子写入。
+- **短期能力 Token（Capability Token）**：为每个 Tab 签发独立 `cap_` 短期 Token（30 分钟滑动续期，断开挂载或关闭 Tab 时立即吊销），作用域严格限定在单个 Tab 内；主 Relay Token 永不进入模型上下文与 Shell 历史，且 URL 采用无转义 `base64url` 编码。若 Relay 响应未返回 `cap_` 能力 Token（例如版本错配），该 Tab 引用直接标记为 `[UNAVAILABLE]` 并给出 `[UNAUTHORIZED]` 原因，绝不回退到主 Relay Token。
+- **本地监听与 CSWSH 防御**：Relay 仅绑定 `127.0.0.1`（`localhost` 自动归一化为 `127.0.0.1`），Token 校验使用恒定时间比较（`timingSafeEqual`），严格拦截跨站网页 `Origin` 请求，配置文件以 `0600` 权限原子写入。配置或 `--host` 指向任何非回环地址时直接以配置错误拒绝启动，不会绑定到可路由网卡。
 - **绝不误关日常浏览器**：CDP Router 主动拦截 `Browser.close`，仅断开当前 CDP WebSocket 会话，保障用户真实 Chrome 窗口安全。
 - **双授权模式与敏感页屏蔽**：
   - 支持 **按需自动 Attach（`on-demand`）** 与 **仅手动白名单（`manual-allowlist`）** 两种模式，可在扩展 Popup 或网页右键菜单一键授权/撤销。

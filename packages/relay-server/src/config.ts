@@ -5,8 +5,38 @@ import path from "node:path";
 import {
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
+  RELAY_LOOPBACK_HOSTS,
+  isLoopbackRelayHost,
   type RelayConfigFile,
 } from "@pi-browser-tabs/protocol";
+
+export class RelayConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RelayConfigError";
+  }
+}
+
+/**
+ * Resolve the Relay bind address to a supported loopback literal.
+ *
+ * The Relay bridges the user's real browser and exposes an unauthenticated `/health` probe,
+ * so it must never listen on a routable interface. Anything but loopback is a config error.
+ */
+export function normalizeRelayHost(input?: string): string {
+  const raw = (input ?? "").trim().toLowerCase();
+  if (!raw) {
+    return DEFAULT_RELAY_HOST;
+  }
+  // `localhost` is the only alias we accept, mapped explicitly to avoid DNS ambiguity.
+  const host = raw === "localhost" ? DEFAULT_RELAY_HOST : raw;
+  if (!isLoopbackRelayHost(host)) {
+    throw new RelayConfigError(
+      `Relay host must be a loopback address (${RELAY_LOOPBACK_HOSTS.join(", ")}); refusing to use "${input}"`,
+    );
+  }
+  return host;
+}
 
 export function getDefaultRelayConfigDir(): string {
   const override = process.env.PI_BROWSER_RELAY_DIR?.trim();
@@ -84,7 +114,7 @@ export function ensureRelayConfig(options?: {
   const envToken = process.env.PI_BROWSER_RELAY_TOKEN?.trim();
 
   const next: RelayConfigFile = {
-    host: options?.host ?? existing?.host ?? DEFAULT_RELAY_HOST,
+    host: normalizeRelayHost(options?.host ?? existing?.host),
     port:
       options?.port ??
       (envPort && Number.isInteger(envPort) ? envPort : undefined) ??

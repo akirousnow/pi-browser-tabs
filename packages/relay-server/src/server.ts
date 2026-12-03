@@ -2,7 +2,6 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
-  DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
   PROTOCOL_VERSION,
   buildScopedCdpUrl,
@@ -15,6 +14,7 @@ import {
   validateExtensionUpgrade,
 } from "./auth.js";
 import { CdpRouter, type CdpClientScope } from "./cdp-router.js";
+import { normalizeRelayHost } from "./config.js";
 import { ExtHub, RelayRpcError, toTargetId } from "./ext-hub.js";
 
 export interface RelayServerOptions {
@@ -101,7 +101,8 @@ function errorStatusCode(err: unknown): number {
 export async function createRelayServer(
   options: RelayServerOptions,
 ): Promise<RelayServerInstance> {
-  const host = options.host ?? DEFAULT_RELAY_HOST;
+  // Fail fast instead of binding a routable interface: the Relay only serves loopback clients.
+  const host = normalizeRelayHost(options.host);
   const requestedPort = options.port ?? DEFAULT_RELAY_PORT;
   const token = options.token;
 

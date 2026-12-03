@@ -2,17 +2,15 @@ import {
   DEFAULT_IDLE_DETACH_MINUTES,
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
-  type AuthMode,
+  normalizeAuthorizationPolicy,
+  type AuthorizationPolicy,
 } from "@pi-browser-tabs/protocol";
 
-export interface ExtensionSettings {
+export interface ExtensionSettings extends AuthorizationPolicy {
   host: string;
   port: number;
   token: string;
   enabled: boolean;
-  authMode: AuthMode;
-  blockedDomains: string[];
-  idleDetachMinutes: number;
 }
 
 export interface SessionRuntimeState {
@@ -44,14 +42,7 @@ export async function loadSettings(): Promise<ExtensionSettings> {
         : DEFAULT_SETTINGS.port,
     token: typeof raw.token === "string" ? raw.token.trim() : DEFAULT_SETTINGS.token,
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_SETTINGS.enabled,
-    authMode: raw.authMode === "manual-allowlist" ? "manual-allowlist" : "on-demand",
-    blockedDomains: Array.isArray(raw.blockedDomains)
-      ? raw.blockedDomains.map((d) => String(d).trim()).filter(Boolean)
-      : [],
-    idleDetachMinutes:
-      typeof raw.idleDetachMinutes === "number" && raw.idleDetachMinutes >= 0
-        ? raw.idleDetachMinutes
-        : DEFAULT_SETTINGS.idleDetachMinutes,
+    ...normalizeAuthorizationPolicy(raw),
   };
 }
 
