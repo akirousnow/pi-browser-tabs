@@ -993,4 +993,88 @@ describe("Relay Server + Scoped CDP Router", () => {
     );
     expect(ext.attachCalls).toEqual([101]);
   });
+
+  it("auto-attaches a popup whose opener is first learned from a later tab.updated", async () => {
+    const token = "popup_late_opener_token_1234567";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    expect(ext.attachCalls).toEqual([101]);
+
+    // Chrome often reports the popup before it knows its openerTabId.
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(777, { title: "OAuth Popup", url: "https://oauth.example/login" }),
+    });
+    await sleep(30);
+    expect(ext.attachCalls).toEqual([101]);
+
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(777, {
+        openerTabId: 101,
+        title: "OAuth Popup",
+        url: "https://oauth.example/login",
+      }),
+    });
+    await sleep(80);
+
+    expect(ext.attachCalls).toContain(777);
+    expect(
+      cdp.events.some(
+        (e) =>
+          e.method === "Target.attachedToTarget" && e.params?.targetInfo?.targetId === "tab-777",
+      ),
+    ).toBe(true);
+  });
+
+  it("announces a discovered target exactly once despite the duplicate first appearance", async () => {
+    const token = "announce_once_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setDiscoverTargets", { discover: true });
+
+    // ExtHub emits tabCreated + tabUpdated for a tab's first appearance.
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(303, {
+        openerTabId: 101,
+        title: "OAuth Popup",
+        url: "https://oauth.example/login",
+      }),
+    });
+    await sleep(60);
+
+    const popupEvents = cdp.events.filter((e) => e.params?.targetInfo?.targetId === "tab-303");
+    expect(popupEvents.filter((e) => e.method === "Target.targetCreated")).toHaveLength(1);
+    expect(popupEvents.filter((e) => e.method === "Target.targetInfoChanged")).toHaveLength(0);
+  });
 });

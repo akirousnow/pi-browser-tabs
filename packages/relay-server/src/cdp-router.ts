@@ -47,6 +47,8 @@ interface CdpClientState {
   childReverseMap: Map<string, string>;
   /** tabs for which we incremented extHub CDP refcount */
   heldTabRefs: Set<number>;
+  /** tabId -> signature of the last announced TargetInfo, so a target is announced once */
+  announcedTargets: Map<number, string>;
 }
 
 export class CdpRouter {
@@ -93,6 +95,7 @@ export class CdpRouter {
       sessionRoutes: new Map(),
       childReverseMap: new Map(),
       heldTabRefs: new Set(),
+      announcedTargets: new Map(),
     };
 
     this.clients.add(client);
@@ -119,6 +122,7 @@ export class CdpRouter {
     client.rootSessionsByTab.clear();
     client.sessionRoutes.clear();
     client.childReverseMap.clear();
+    client.announcedTargets.clear();
   }
 
   private sendJson(ws: WebSocket, payload: unknown): void {
@@ -412,9 +416,11 @@ export class CdpRouter {
         client.discoverTargets = Boolean(params.discover);
         if (client.discoverTargets) {
           for (const tab of this.getScopedTabs(client)) {
+            const info = toCdpTargetInfo(tab);
+            client.announcedTargets.set(tab.tabId, JSON.stringify(info));
             this.sendJson(client.ws, {
               method: "Target.targetCreated",
-              params: { targetInfo: toCdpTargetInfo(tab) },
+              params: { targetInfo: info },
             });
           }
         }
@@ -518,6 +524,7 @@ export class CdpRouter {
         const tab = await this.extHub.createTab(url, false);
         const targetInfo = toCdpTargetInfo(tab);
         if (client.discoverTargets) {
+          client.announcedTargets.set(tab.tabId, JSON.stringify(targetInfo));
           this.sendJson(client.ws, {
             method: "Target.targetCreated",
             params: { targetInfo },
@@ -747,46 +754,11 @@ export class CdpRouter {
   }
 
   private handleTabCreated(tab: TabInfo): void {
-    const info = toCdpTargetInfo(tab);
-    for (const client of this.clients) {
-      // Automatically enroll popup / target="_blank" tabs opened by an in-scope tab!
-      const enrolled = this.enrollPopupTarget(client, tab);
-      if (!enrolled && !this.isTabInScope(client, tab.tabId)) continue;
-      if (tab.restricted) continue;
-
-      if (client.discoverTargets) {
-        this.sendJson(client.ws, {
-          method: "Target.targetCreated",
-          params: { targetInfo: info },
-        });
-      }
-      if (client.autoAttach && !client.rootSessionsByTab.has(tab.tabId)) {
-        void this.attachTabForClient(client, tab.tabId, true).catch(() => {
-          // Newly spawned tabs may not be ready yet; ignore transient attach failure
-        });
-      }
-    }
+    this.handleTabDiscovered(tab);
   }
 
   private handleTabUpdated(tab: TabInfo): void {
-    const info = toCdpTargetInfo(tab);
-    for (const client of this.clients) {
-      if (this.enrollPopupTarget(client, tab)) {
-        if (client.discoverTargets) {
-          this.sendJson(client.ws, {
-            method: "Target.targetCreated",
-            params: { targetInfo: info },
-          });
-        }
-        continue;
-      }
-      if (!client.discoverTargets || !this.isTabInScope(client, tab.tabId)) continue;
-      if (tab.restricted) continue;
-      this.sendJson(client.ws, {
-        method: "Target.targetInfoChanged",
-        params: { targetInfo: info },
-      });
-    }
+    this.handleTabDiscovered(tab);
   }
 
   /**
@@ -804,9 +776,54 @@ export class CdpRouter {
     return true;
   }
 
+  /**
+   * Single discovery path for tabCreated and tabUpdated: enroll a popup if the rules allow
+   * it, announce it once, auto-attach it when the client asked for that, and report later
+   * changes as Target.targetInfoChanged.
+   */
+  private handleTabDiscovered(tab: TabInfo): void {
+    const info = toCdpTargetInfo(tab);
+    const signature = JSON.stringify(info);
+
+    for (const client of this.clients) {
+      this.enrollPopupTarget(client, tab);
+      if (!this.isTabInScope(client, tab.tabId)) continue;
+      if (tab.restricted) continue;
+
+      const announced = client.announcedTargets.get(tab.tabId);
+      if (announced === undefined) {
+        client.announcedTargets.set(tab.tabId, signature);
+        if (client.discoverTargets) {
+          this.sendJson(client.ws, {
+            method: "Target.targetCreated",
+            params: { targetInfo: info },
+          });
+        }
+        // A popup whose opener only shows up in a later tab.updated still gets mounted.
+        if (client.autoAttach && !client.rootSessionsByTab.has(tab.tabId)) {
+          void this.attachTabForClient(client, tab.tabId, true).catch(() => {
+            // Newly spawned tabs may not be ready yet; ignore transient attach failure
+          });
+        }
+        continue;
+      }
+
+      // ExtHub emits tabCreated + tabUpdated for a tab first appearance; only a real change
+      // is worth a second event.
+      if (announced === signature) continue;
+      client.announcedTargets.set(tab.tabId, signature);
+      if (!client.discoverTargets) continue;
+      this.sendJson(client.ws, {
+        method: "Target.targetInfoChanged",
+        params: { targetInfo: info },
+      });
+    }
+  }
+
   private handleTabRemoved(tabId: number): void {
     const targetId = toTargetId(tabId);
     for (const client of this.clients) {
+      client.announcedTargets.delete(tabId);
       if (!this.isTabInScope(client, tabId)) continue;
       const rootSessionId = client.rootSessionsByTab.get(tabId);
       if (rootSessionId) {

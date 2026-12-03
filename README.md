@@ -41,7 +41,7 @@
 
 ### 完整 CDP 路由与 `agent-browser` 深度协同
 - **复用日常登录态**：直接操作你已打开并登录的真实标签页，无需重新认证或启动独立无头浏览器。
-- **弹窗与子帧透明支持**：自动将当前作用域 Tab 打开的 `target="_blank"` / OAuth 弹窗（基于 `openerTabId`）纳入同一 CDP 作用域，并支持 OOPIF iframe / Worker 子会话路由。
+- **弹窗与子帧透明支持**：自动将当前作用域 Tab 打开的 `target="_blank"` / OAuth 弹窗（基于 `openerTabId`）纳入同一 CDP 作用域，并支持 OOPIF iframe / Worker 子会话路由。弹窗的发现与挂载只有一条路径：无论 `openerTabId` 在创建事件还是后续更新事件中出现，都按同一策略入域并按 `autoAttach` 自动挂载；同一目标只宣告一次 `Target.targetCreated`，之后的变化走 `Target.targetInfoChanged`。
 - **真实版本透传**：Chrome 扩展连接时上报真实 Chrome 版本号与 `User-Agent`，消除 `agent-browser` 过时版本告警。
 - **上下文引导与生命周期兜底**：
   - 自动检测 `agent-browser` 安装状态，向模型注入每 Tab 独立命令前缀、无障碍快照（`snapshot -i`）与截图读图建议。
