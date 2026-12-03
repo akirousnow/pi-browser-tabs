@@ -5,10 +5,12 @@ import {
   DEFAULT_RELAY_PORT,
   PROTOCOL_VERSION,
   buildScopedCdpUrl,
+  isCapabilityToken,
   type RelayClientEvent,
   type TabInfo,
 } from "@pi-browser-tabs/protocol";
 import {
+  extractBearerToken,
   validateApiRequest,
   validateCdpRequest,
   validateExtensionUpgrade,
@@ -376,10 +378,15 @@ export async function createRelayServer(
         rejectUpgrade(socket, 401, auth.reason ?? "Unauthorized");
         return;
       }
+      // Only a capability token is a revocable per-tab grant; a master-token handshake is
+      // governed by the tab's mount state alone, so it records no grantToken.
+      const presentedToken =
+        pathToken ?? extractBearerToken(req) ?? url.searchParams.get("token") ?? undefined;
       const scope: CdpClientScope = {
         kind: "tab",
         primaryTabId: tabId,
         allowedTabIds: new Set([tabId]),
+        grantToken: isCapabilityToken(presentedToken) ? presentedToken : undefined,
       };
       wss.handleUpgrade(req, socket, head, (ws) => {
         cdpRouter.handleConnection(ws, scope);
