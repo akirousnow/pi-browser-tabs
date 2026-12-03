@@ -267,6 +267,25 @@ describe("Relay Server + Scoped CDP Router", () => {
     }
   });
 
+  /**
+   * Attach a tab, open a scoped CDP socket for it and mount it through Target.setAutoAttach,
+   * so a test starts from "authorized and drivable" in one line.
+   */
+  async function setupScopedClient(port: number, token: string, tabId: number) {
+    const attach = await attachTab(port, token, tabId);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
+      .params.sessionId as string;
+    return { cdp, rootSessionId, cdpToken: attach.cdpToken };
+  }
+
   it("enforces Origin & token auth and isolates Scoped CDP to the requested tab", async () => {
     const token = "test-secret-token-1234567890";
     relay = await createRelayServer({
@@ -822,6 +841,129 @@ describe("Relay Server + Scoped CDP Router", () => {
     );
     expect(closeInfo.code).toBe(4403);
     expect(closeInfo.reason).toContain("CAP_EXPIRED");
+  });
+
+  it("re-validates the primary tab's grant on popup-only session commands", async () => {
+    const token = "popup_grant_recheck_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+      capTokenTtlMs: 40,
+      // Keep the idle reaper out of the way: this case asserts the per-message gate.
+      idleCheckIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const { cdp } = await setupScopedClient(relay.port, token, 101);
+
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(303, { openerTabId: 101, title: "OAuth Popup", url: "https://oauth.example/login" }),
+    });
+    await waitUntil(() => ext.attachCalls.includes(303), "the popup to auto-attach");
+    const popup = await cdp.send("Target.attachToTarget", { targetId: "tab-303" });
+    const popupSessionId = popup.sessionId as string;
+    const before = await cdp.send("Runtime.evaluate", { expression: "1" }, popupSessionId);
+    expect(before.result.value).toBe("ok:303");
+
+    // The grant that admitted this socket expires while the client only ever talks to the
+    // popup; the 30s reaper is disabled, so only the per-message gate can notice.
+    await sleep(80);
+
+    await expect(
+      cdp.send("Runtime.evaluate", { expression: "1" }, popupSessionId),
+    ).rejects.toThrow(/UNAUTHORIZED/);
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      1_000,
+      "scoped CDP socket stayed open after the primary tab's grant expired",
+    );
+    expect(closeInfo.code).toBe(4403);
+  });
+
+  it("re-mounts a tab whose capability grant expired instead of reusing the old debugger session", async () => {
+    const token = "cap_expiry_remount_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+      capTokenTtlMs: 30,
+      idleCheckIntervalMs: 10,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+    expect(ext.attachCalls).toEqual([101]);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await withTimeout(
+      cdp.closed,
+      2_000,
+      "idle reaper did not close the scoped socket of an expired grant",
+    );
+
+    // Expiry is a full revocation: the mount is gone and Chrome is asked to detach, so the
+    // debugger session cannot outlive the grant.
+    await waitUntil(() => ext.detachCalls.includes(101), "the relay to detach the expired tab");
+    const statusRes = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(((await statusRes.json()) as RelayStatus).attachedTabIds).toEqual([]);
+
+    // Re-attaching must mount the tab again rather than reusing the still-open session.
+    await attachTab(relay.port, token, 101);
+    expect(ext.attachCalls).toEqual([101, 101]);
+  });
+
+  it("stops forwarding debugger events to a socket whose authorization was revoked", async () => {
+    const token = "revoked_events_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const { cdp, rootSessionId } = await setupScopedClient(relay.port, token, 101);
+
+    await cdp.send("Runtime.evaluate", { expression: "1" }, rootSessionId);
+    ext.send({
+      type: "debugger.event",
+      tabId: 101,
+      method: "Runtime.consoleAPICalled",
+      params: { type: "log" },
+    });
+    await waitUntil(
+      () => cdp.events.some((e) => e.method === "Runtime.consoleAPICalled"),
+      "the debugger event to be forwarded",
+    );
+
+    const detachRes = await fetch(`http://127.0.0.1:${relay.port}/api/tabs/101/detach`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(detachRes.status).toBe(200);
+    await withTimeout(cdp.closed, 1_000, "scoped CDP socket stayed open after the tab was detached");
+
+    const eventsAtRevocation = cdp.events.length;
+    ext.send({
+      type: "debugger.event",
+      tabId: 101,
+      method: "Runtime.consoleAPICalled",
+      params: { type: "warning" },
+    });
+    // Negative assertion: nothing can be awaited here, so a bounded window is the only check.
+    await sleep(50);
+    expect(cdp.events.length).toBe(eventsAtRevocation);
   });
 
   it("closes scoped CDP clients when chrome.debugger detaches", async () => {

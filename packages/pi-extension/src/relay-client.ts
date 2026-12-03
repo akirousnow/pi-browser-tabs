@@ -138,8 +138,18 @@ export class RelayClient {
     }
   }
 
-  async shutdownRunningRelay(tokenOverride?: string): Promise<boolean> {
+  /**
+   * Ask a running relay to shut down.
+   *
+   * `epoch` is the caller's ownership token: a start/restart flow that has already been
+   * superseded must never kill the relay a newer flow just brought up, so the guard is
+   * re-checked right before the shutdown request leaves this process.
+   */
+  async shutdownRunningRelay(tokenOverride?: string, epoch?: number): Promise<boolean> {
+    const my = epoch ?? this.epoch;
+    if (!this.isCurrent(my)) return false;
     const health = await this.checkHealth(600);
+    if (!this.isCurrent(my)) return false;
     if (!health.ok) return true;
 
     const config = this.getConfig();
@@ -181,10 +191,14 @@ export class RelayClient {
   }
 
   async ensureRelayRunning(options?: { autoUpgrade?: boolean }): Promise<boolean> {
+    // Ownership token for this flow. Every await below can be overtaken by /browser off
+    // followed by /browser on, so a stale flow must neither shut a relay down nor spawn one.
+    const my = this.epoch;
     this.config = ensureRelayConfig({ configPath: this.configPath });
     const cliPath = resolveRelayCliPath();
 
     const health = await this.checkHealth();
+    if (!this.isCurrent(my)) return false;
     if (health.ok) {
       // If a stale relay from an older protocol version is running and we have a bundled CLI, hot-upgrade it!
       if (
@@ -193,7 +207,8 @@ export class RelayClient {
         health.version &&
         health.version !== PROTOCOL_VERSION
       ) {
-        await this.shutdownRunningRelay();
+        await this.shutdownRunningRelay(undefined, my);
+        if (!this.isCurrent(my)) return false;
       } else {
         this.relayReachable = true;
         return true;
@@ -204,6 +219,7 @@ export class RelayClient {
       this.relayReachable = false;
       return false;
     }
+    if (!this.isCurrent(my)) return false;
 
     try {
       const child = spawn(
@@ -224,6 +240,7 @@ export class RelayClient {
     const deadline = Date.now() + 4_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 150));
+      if (!this.isCurrent(my)) return false;
       const probe = await this.checkHealth(600);
       if (probe.ok) {
         this.relayReachable = true;
@@ -257,7 +274,7 @@ export class RelayClient {
     const my = ++this.epoch;
     this.closed = false;
     this.closeEventStreamOnly();
-    await this.shutdownRunningRelay();
+    await this.shutdownRunningRelay(undefined, my);
     if (!this.isCurrent(my)) return false;
     const ok = await this.ensureRelayRunning({ autoUpgrade: false });
     if (!this.isCurrent(my)) return false;
@@ -274,7 +291,7 @@ export class RelayClient {
     const my = ++this.epoch;
     this.closed = false;
     this.closeEventStreamOnly();
-    await this.shutdownRunningRelay(oldToken);
+    await this.shutdownRunningRelay(oldToken, my);
     this.config = rotateRelayToken(this.configPath);
     if (!this.isCurrent(my)) {
       return { config: this.config, restarted: false };

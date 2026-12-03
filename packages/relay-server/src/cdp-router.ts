@@ -288,18 +288,19 @@ export class CdpRouter {
         `Chrome tab ${tabId} is outside this CDP client scope`,
       );
     }
-    if (
-      tabId === client.scope.primaryTabId &&
-      !this.extHub.isTabCapTokenCurrent(client.scope.grantToken, tabId)
-    ) {
+    // The whole socket was authorized for the primary tab, so its grant is re-validated on
+    // every message, not only when the message happens to target the primary tab. A client
+    // that only ever talks to a popup must not outlive the grant that admitted it.
+    const primaryTabId = client.scope.primaryTabId;
+    if (!this.extHub.isTabCapTokenCurrent(client.scope.grantToken, primaryTabId)) {
       throw new RelayRpcError(
         "UNAUTHORIZED",
-        `Capability grant for Chrome tab ${tabId} is no longer valid; re-attach the tab for a new grant`,
+        `Capability grant for Chrome tab ${primaryTabId} is no longer valid; re-attach the tab for a new grant`,
       );
     }
     // Keep the grant alive while the connection is in use, whatever tab the message targets.
     if (client.scope.grantToken) {
-      this.extHub.renewTabCapToken(client.scope.primaryTabId);
+      this.extHub.renewTabCapToken(primaryTabId);
     }
     this.extHub.assertTabOperable(tabId);
   }
@@ -746,8 +747,10 @@ export class CdpRouter {
 
       if (client.scope.kind !== "tab") continue;
       if (client.scope.primaryTabId === tabId) {
-        // Revocation can be reported twice (e.g. lost authorization, then the detach it
-        // triggers); never send a second close frame on a socket that is already closing.
+        // Leave the routing set before the close frame is queued: the socket only reports
+        // CLOSING once `close()` returns, and a revoked client must not receive anything in
+        // between. Cleanup is idempotent, so the socket's own close event is a no-op later.
+        this.cleanupClient(client);
         if (client.ws.readyState === 1) {
           client.ws.close(4403, `Authorization revoked: ${reason}`);
         }

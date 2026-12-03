@@ -43,6 +43,7 @@ export interface DebuggerEventPayload {
 /**
  * Why a tab stopped being operable. Emitted through `authorizationRevoked` so `CdpRouter`
  * can drop live CDP sessions instead of letting them outlive their authorization.
+ *
  */
 export type AuthorizationRevocationReason = ErrorCode | "CAP_EXPIRED";
 
@@ -235,6 +236,8 @@ export class ExtHub extends EventEmitter {
     reason: AuthorizationRevocationReason,
     wasMounted: boolean,
   ): void {
+    const tab = this.tabs.get(tabId);
+    if (tab) tab.attached = false;
     this.lastActivityAt.delete(tabId);
     this.revokeTabAuthorization(tabId, reason);
     this.emit("tabsChanged", this.getTabs());
@@ -253,7 +256,6 @@ export class ExtHub extends EventEmitter {
         { tab, policy: this.policy },
       );
       if (!loss) continue;
-      tab.attached = false;
       this.revokeLostAuthorization(tab.tabId, loss, true);
     }
   }
@@ -745,12 +747,17 @@ export class ExtHub extends EventEmitter {
     void this.reapIdleAttachedTabs();
   }
 
-  /** Idle timer pass: expired grants must lose their live connections, not only new ones. */
+  /**
+   * Idle timer pass: an expired grant is a full revocation, not just a deleted token. The
+   * mount has to go with it, otherwise `POST /attach` would see `attached: true` and reuse
+   * the still-open `chrome.debugger` session instead of mounting the tab again.
+   */
   private reapExpiredCapGrants(): void {
     const now = Date.now();
     for (const [tabId, entry] of [...this.tabCapTokens]) {
       if (entry.expiresAt > now) continue;
-      this.revokeTabAuthorization(tabId, "CAP_EXPIRED");
+      const wasMounted = this.tabs.get(tabId)?.attached ?? false;
+      this.revokeLostAuthorization(tabId, "CAP_EXPIRED", wasMounted);
     }
   }
 
