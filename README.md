@@ -16,7 +16,9 @@
 - **绝不误关日常浏览器**：CDP Router 主动拦截 `Browser.close`，仅断开当前 CDP WebSocket 会话，保障用户真实 Chrome 窗口安全。
 - **双授权模式与敏感页屏蔽**：
   - 支持 **按需自动 Attach（`on-demand`）** 与 **仅手动白名单（`manual-allowlist`）** 两种模式，可在扩展 Popup 或网页右键菜单一键授权/撤销。
+  - 授权只来自用户操作：`manual-allowlist` 下 Relay 新建的 Tab **不再自动加白**（返回的 `allowed` 为 `false`），必须在 Popup 或网页右键菜单显式允许后才能挂载，否则返回 `[TAB_NOT_ALLOWED]`。
   - 自动屏蔽浏览器内部协议（`chrome://`、`chrome-extension://`、`devtools://`、`about:` 等）、Chrome Web Store 及自定义**域名黑名单**（自动覆盖子域名）。
+- **作用域严格限定**：单 Tab 作用域的 CDP 客户端只能驱动该 Tab 及符合规则的弹窗，不能用 `Target.createTarget` 新建 Tab（返回 `[TAB_NOT_ALLOWED]`，新建 Tab 需要全局作用域 `/cdp/<token>/all`）；命中黑名单的弹窗不会进入作用域，其标题与 URL 不会出现在 `Target.getTargets` / `Target.targetCreated` 中。
 - **空闲自动回收与紧急断开**：支持配置空闲自动释放时间（默认 10 分钟，仅在无活跃 CDP 连接时自动 Detach），也可随时一键释放单个或全部调试挂载。被回收或解挂的 Tab **不会静默自愈**：后续命令直接返回 `[DEBUGGER_DETACHED]`，必须重新挂载取得新的能力 Token。
 
 ### 授权撤销与错误码
@@ -33,12 +35,13 @@
 | 解挂 / 被动断开 / Tab 关闭 / 扩展断连 / 授权过期回收 | `4403`（reason 为 `DEBUGGER_DETACHED`、`TAB_NOT_FOUND`、`EXTENSION_DISCONNECTED`、`CAP_EXPIRED`） | 连接随授权一起失效，不再转发任何命令或事件 |
 | 命令发往未挂载的 Tab | `[DEBUGGER_DETACHED]` | 不隐式重新挂载，需重新 `attach` 取得新授权 |
 | 页面命中黑名单 / 手动白名单未授权 | `[TAB_RESTRICTED]` / `[TAB_NOT_ALLOWED]` | 命令在转发前被拒绝 |
+| 单 Tab 作用域内调用 `Target.createTarget` | `[TAB_NOT_ALLOWED]` | 新建 Tab 需要全局作用域 `/cdp/<token>/all`，单 Tab 授权不能自我扩权 |
 
 - **重新授权路径**：`POST /api/tabs/<id>/attach` 会重新挂载并签发新的 `cap_` 能力 Token，客户端应改用新 URL 重连，而不是复用旧连接或旧 Token。
 
 ### 完整 CDP 路由与 `agent-browser` 深度协同
 - **复用日常登录态**：直接操作你已打开并登录的真实标签页，无需重新认证或启动独立无头浏览器。
-- **弹窗与子帧透明支持**：自动将当前作用域 Tab 打开的 `target="_blank"` / OAuth 弹窗（基于 `openerTabId`）纳入同一 CDP 作用域，并支持 OOPIF iframe / Worker 子会话路由。
+- **弹窗与子帧透明支持**：自动将当前作用域 Tab 打开的 `target="_blank"` / OAuth 弹窗（基于 `openerTabId`）纳入同一 CDP 作用域，并支持 OOPIF iframe / Worker 子会话路由。弹窗的发现与挂载只有一条路径：无论 `openerTabId` 在创建事件还是后续更新事件中出现，都按同一策略入域并按 `autoAttach` 自动挂载；同一目标只宣告一次 `Target.targetCreated`，之后的变化走 `Target.targetInfoChanged`。
 - **真实版本透传**：Chrome 扩展连接时上报真实 Chrome 版本号与 `User-Agent`，消除 `agent-browser` 过时版本告警。
 - **上下文引导与生命周期兜底**：
   - 自动检测 `agent-browser` 安装状态，向模型注入每 Tab 独立命令前缀、无障碍快照（`snapshot -i`）与截图读图建议。

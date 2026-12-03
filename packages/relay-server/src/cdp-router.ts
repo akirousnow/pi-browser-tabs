@@ -47,6 +47,8 @@ interface CdpClientState {
   childReverseMap: Map<string, string>;
   /** tabs for which we incremented extHub CDP refcount */
   heldTabRefs: Set<number>;
+  /** tabId -> signature of the last announced TargetInfo, so a target is announced once */
+  announcedTargets: Map<number, string>;
 }
 
 export class CdpRouter {
@@ -93,6 +95,7 @@ export class CdpRouter {
       sessionRoutes: new Map(),
       childReverseMap: new Map(),
       heldTabRefs: new Set(),
+      announcedTargets: new Map(),
     };
 
     this.clients.add(client);
@@ -119,6 +122,7 @@ export class CdpRouter {
     client.rootSessionsByTab.clear();
     client.sessionRoutes.clear();
     client.childReverseMap.clear();
+    client.announcedTargets.clear();
   }
 
   private sendJson(ws: WebSocket, payload: unknown): void {
@@ -151,12 +155,14 @@ export class CdpRouter {
   }
 
   private getScopedTabs(client: CdpClientState): TabInfo[] {
-    const allTabs = this.extHub.getTabs();
+    // A restricted page can never be driven, so it must not surface through discovery
+    // either: its title and URL would otherwise leak to a client that cannot use it.
+    const visibleTabs = this.extHub.getTabs().filter((t) => !t.restricted);
     if (client.scope.kind === "all") {
-      return allTabs.filter((t) => !t.restricted);
+      return visibleTabs;
     }
     const { primaryTabId, allowedTabIds } = client.scope;
-    const filtered = allTabs.filter((t) => allowedTabIds.has(t.tabId));
+    const filtered = visibleTabs.filter((t) => allowedTabIds.has(t.tabId));
     // Ensure primaryTabId always comes first so CDP clients pick it as default page.
     filtered.sort((a, b) => {
       if (a.tabId === primaryTabId) return -1;
@@ -410,9 +416,11 @@ export class CdpRouter {
         client.discoverTargets = Boolean(params.discover);
         if (client.discoverTargets) {
           for (const tab of this.getScopedTabs(client)) {
+            const info = toCdpTargetInfo(tab);
+            client.announcedTargets.set(tab.tabId, JSON.stringify(info));
             this.sendJson(client.ws, {
               method: "Target.targetCreated",
-              params: { targetInfo: toCdpTargetInfo(tab) },
+              params: { targetInfo: info },
             });
           }
         }
@@ -504,13 +512,19 @@ export class CdpRouter {
       }
 
       case "Target.createTarget": {
+        // A tab-scoped grant must never widen itself: a brand new tab is not an authorized
+        // tab, so opening one requires the global scope.
+        if (client.scope.kind === "tab") {
+          throw new RelayRpcError(
+            "TAB_NOT_ALLOWED",
+            "Creating Chrome tabs requires the global CDP scope (/cdp/<token>/all); a tab-scoped grant cannot widen itself",
+          );
+        }
         const url = typeof params.url === "string" ? params.url : "about:blank";
         const tab = await this.extHub.createTab(url, false);
-        if (client.scope.kind === "tab") {
-          client.scope.allowedTabIds.add(tab.tabId);
-        }
         const targetInfo = toCdpTargetInfo(tab);
         if (client.discoverTargets) {
+          client.announcedTargets.set(tab.tabId, JSON.stringify(targetInfo));
           this.sendJson(client.ws, {
             method: "Target.targetCreated",
             params: { targetInfo },
@@ -740,53 +754,65 @@ export class CdpRouter {
   }
 
   private handleTabCreated(tab: TabInfo): void {
-    const info = toCdpTargetInfo(tab);
-    for (const client of this.clients) {
-      // Automatically enroll popup / target="_blank" tabs opened by an in-scope tab!
-      if (
-        client.scope.kind === "tab" &&
-        !client.scope.allowedTabIds.has(tab.tabId) &&
-        typeof tab.openerTabId === "number" &&
-        client.scope.allowedTabIds.has(tab.openerTabId)
-      ) {
-        client.scope.allowedTabIds.add(tab.tabId);
-      } else if (!this.isTabInScope(client, tab.tabId)) {
-        continue;
-      }
-
-      if (client.discoverTargets) {
-        this.sendJson(client.ws, {
-          method: "Target.targetCreated",
-          params: { targetInfo: info },
-        });
-      }
-      if (client.autoAttach && !tab.restricted && !client.rootSessionsByTab.has(tab.tabId)) {
-        void this.attachTabForClient(client, tab.tabId, true).catch(() => {
-          // Newly spawned tabs may not be ready yet; ignore transient attach failure
-        });
-      }
-    }
+    this.handleTabDiscovered(tab);
   }
 
   private handleTabUpdated(tab: TabInfo): void {
+    this.handleTabDiscovered(tab);
+  }
+
+  /**
+   * The only place a tab-scoped client gains a new tab: a popup opened by a tab that is
+   * already in scope. Restricted pages, tabs without a known opener and tabs that are
+   * already enrolled all fall through, so lifecycle events cannot widen the scope.
+   */
+  private enrollPopupTarget(client: CdpClientState, tab: TabInfo): boolean {
+    if (client.scope.kind !== "tab") return false;
+    if (client.scope.allowedTabIds.has(tab.tabId)) return false;
+    if (tab.restricted) return false;
+    if (typeof tab.openerTabId !== "number") return false;
+    if (!client.scope.allowedTabIds.has(tab.openerTabId)) return false;
+    client.scope.allowedTabIds.add(tab.tabId);
+    return true;
+  }
+
+  /**
+   * Single discovery path for tabCreated and tabUpdated: enroll a popup if the rules allow
+   * it, announce it once, auto-attach it when the client asked for that, and report later
+   * changes as Target.targetInfoChanged.
+   */
+  private handleTabDiscovered(tab: TabInfo): void {
     const info = toCdpTargetInfo(tab);
+    const signature = JSON.stringify(info);
+
     for (const client of this.clients) {
-      if (
-        client.scope.kind === "tab" &&
-        !client.scope.allowedTabIds.has(tab.tabId) &&
-        typeof tab.openerTabId === "number" &&
-        client.scope.allowedTabIds.has(tab.openerTabId)
-      ) {
-        client.scope.allowedTabIds.add(tab.tabId);
+      this.enrollPopupTarget(client, tab);
+      if (!this.isTabInScope(client, tab.tabId)) continue;
+      if (tab.restricted) continue;
+
+      const announced = client.announcedTargets.get(tab.tabId);
+      if (announced === undefined) {
+        client.announcedTargets.set(tab.tabId, signature);
         if (client.discoverTargets) {
           this.sendJson(client.ws, {
             method: "Target.targetCreated",
             params: { targetInfo: info },
           });
         }
+        // A popup whose opener only shows up in a later tab.updated still gets mounted.
+        if (client.autoAttach && !client.rootSessionsByTab.has(tab.tabId)) {
+          void this.attachTabForClient(client, tab.tabId, true).catch(() => {
+            // Newly spawned tabs may not be ready yet; ignore transient attach failure
+          });
+        }
         continue;
       }
-      if (!client.discoverTargets || !this.isTabInScope(client, tab.tabId)) continue;
+
+      // ExtHub emits tabCreated + tabUpdated for a tab first appearance; only a real change
+      // is worth a second event.
+      if (announced === signature) continue;
+      client.announcedTargets.set(tab.tabId, signature);
+      if (!client.discoverTargets) continue;
       this.sendJson(client.ws, {
         method: "Target.targetInfoChanged",
         params: { targetInfo: info },
@@ -797,6 +823,7 @@ export class CdpRouter {
   private handleTabRemoved(tabId: number): void {
     const targetId = toTargetId(tabId);
     for (const client of this.clients) {
+      client.announcedTargets.delete(tabId);
       if (!this.isTabInScope(client, tabId)) continue;
       const rootSessionId = client.rootSessionsByTab.get(tabId);
       if (rootSessionId) {

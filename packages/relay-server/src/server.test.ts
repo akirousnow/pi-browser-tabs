@@ -66,6 +66,7 @@ interface MockExtension {
   ws: WebSocket;
   attachCalls: number[];
   detachCalls: number[];
+  createCalls: string[];
   receivedCommands: Array<{ tabId: number; sessionId?: string; method: string; params?: any }>;
   send(msg: ExtToRelayMessage): void;
 }
@@ -83,6 +84,7 @@ async function createMockExtension(
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ext?token=${token}`);
   const attachCalls: number[] = [];
   const detachCalls: number[] = [];
+  const createCalls: string[] = [];
   const receivedCommands: MockExtension["receivedCommands"] = [];
   const send = (msg: ExtToRelayMessage) => ws.send(JSON.stringify(msg));
 
@@ -137,6 +139,17 @@ async function createMockExtension(
         });
         return;
       }
+      case "tab.create": {
+        const url = String(msg.params?.url ?? "about:blank");
+        createCalls.push(url);
+        send({
+          type: "rpc.response",
+          id: msg.id,
+          ok: true,
+          result: makeTab(900, { title: "Created Tab", url, index: 9 }),
+        });
+        return;
+      }
       default: {
         send({ type: "rpc.response", id: msg.id, ok: true, result: {} });
       }
@@ -156,7 +169,7 @@ async function createMockExtension(
   });
   send({ type: "tabs.sync", tabs });
   await sleep(30);
-  return { ws, attachCalls, detachCalls, receivedCommands, send };
+  return { ws, attachCalls, detachCalls, createCalls, receivedCommands, send };
 }
 
 interface CloseInfo {
@@ -902,5 +915,166 @@ describe("Relay Server + Scoped CDP Router", () => {
     );
     expect(ext.attachCalls).toEqual([]);
     expect(ext.receivedCommands).toEqual([]);
+  });
+
+  it("refuses Target.createTarget for a tab-scoped client but keeps the global scope working", async () => {
+    const token = "create_target_scope_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    const scoped = createCdpClient(attach.cdpUrl);
+    openSockets.push(scoped.ws);
+    await scoped.ready;
+
+    // A tab-scoped grant must never widen itself by opening a brand new tab.
+    await expect(
+      scoped.send("Target.createTarget", { url: "https://example.com" }),
+    ).rejects.toThrow(/TAB_NOT_ALLOWED/);
+    expect(ext.createCalls).toEqual([]);
+
+    // The global scope (/cdp/<token>/all) keeps the previous behaviour.
+    const globalUrl = `ws://127.0.0.1:${relay.port}/cdp/${token}/all`;
+    const global = createCdpClient(globalUrl);
+    openSockets.push(global.ws);
+    await global.ready;
+    const created = await global.send("Target.createTarget", { url: "https://example.com" });
+    expect(created.targetId).toBe("tab-900");
+    expect(ext.createCalls).toEqual(["https://example.com"]);
+  });
+
+  it("keeps restricted popups out of scope and out of target discovery", async () => {
+    const token = "restricted_popup_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setDiscoverTargets", { discover: true });
+
+    // Opened by the in-scope tab, but it hits the blocked-domain list: it must not enroll.
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(555, {
+        openerTabId: 101,
+        title: "Secret Bank",
+        url: "https://bank.example/login",
+        restricted: true,
+        restrictedReason: "Blocked domain (bank.example)",
+      }),
+    });
+    await sleep(50);
+
+    expect(
+      cdp.events.some(
+        (e) => e.method === "Target.targetCreated" && e.params?.targetInfo?.targetId === "tab-555",
+      ),
+    ).toBe(false);
+    const targets = await cdp.send("Target.getTargets");
+    expect(targets.targetInfos.map((t: any) => t.targetId)).toEqual(["tab-101"]);
+    await expect(cdp.send("Target.attachToTarget", { targetId: "tab-555" })).rejects.toThrow(
+      /TAB_NOT_FOUND/,
+    );
+    expect(ext.attachCalls).toEqual([101]);
+  });
+
+  it("auto-attaches a popup whose opener is first learned from a later tab.updated", async () => {
+    const token = "popup_late_opener_token_1234567";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    expect(ext.attachCalls).toEqual([101]);
+
+    // Chrome often reports the popup before it knows its openerTabId.
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(777, { title: "OAuth Popup", url: "https://oauth.example/login" }),
+    });
+    await sleep(30);
+    expect(ext.attachCalls).toEqual([101]);
+
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(777, {
+        openerTabId: 101,
+        title: "OAuth Popup",
+        url: "https://oauth.example/login",
+      }),
+    });
+    await sleep(80);
+
+    expect(ext.attachCalls).toContain(777);
+    expect(
+      cdp.events.some(
+        (e) =>
+          e.method === "Target.attachedToTarget" && e.params?.targetInfo?.targetId === "tab-777",
+      ),
+    ).toBe(true);
+  });
+
+  it("announces a discovered target exactly once despite the duplicate first appearance", async () => {
+    const token = "announce_once_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setDiscoverTargets", { discover: true });
+
+    // ExtHub emits tabCreated + tabUpdated for a tab's first appearance.
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(303, {
+        openerTabId: 101,
+        title: "OAuth Popup",
+        url: "https://oauth.example/login",
+      }),
+    });
+    await sleep(60);
+
+    const popupEvents = cdp.events.filter((e) => e.params?.targetInfo?.targetId === "tab-303");
+    expect(popupEvents.filter((e) => e.method === "Target.targetCreated")).toHaveLength(1);
+    expect(popupEvents.filter((e) => e.method === "Target.targetInfoChanged")).toHaveLength(0);
   });
 });
