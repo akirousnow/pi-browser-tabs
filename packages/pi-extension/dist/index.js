@@ -3759,6 +3759,7 @@ var require_websocket_server = __commonJS({
 });
 
 // src/index.ts
+import crypto2 from "node:crypto";
 import { spawn as spawn3 } from "node:child_process";
 import path4 from "node:path";
 import { fuzzyFilter } from "@earendil-works/pi-tui";
@@ -3768,6 +3769,33 @@ var DEFAULT_RELAY_PORT = 19222;
 var DEFAULT_RELAY_HOST = "127.0.0.1";
 var DEFAULT_CAP_TOKEN_TTL_MS = 30 * 60 * 1e3;
 var PROTOCOL_VERSION = "0.2.0";
+
+// ../protocol/dist/authorization.js
+var RELAY_LOOPBACK_HOSTS = ["127.0.0.1"];
+function isLoopbackRelayHost(host) {
+  return RELAY_LOOPBACK_HOSTS.includes(host);
+}
+var CAP_TOKEN_PREFIX = "cap_";
+function isCapabilityToken(value) {
+  return typeof value === "string" && value.startsWith(CAP_TOKEN_PREFIX);
+}
+function evaluateTabAuthorization(tab, policy) {
+  if (tab.restricted) {
+    return {
+      ok: false,
+      code: "TAB_RESTRICTED",
+      message: `Chrome tab ${tab.tabId} is restricted: ${tab.restrictedReason ?? tab.url}`
+    };
+  }
+  if (policy.authMode === "manual-allowlist" && !tab.allowed) {
+    return {
+      ok: false,
+      code: "TAB_NOT_ALLOWED",
+      message: `Chrome tab ${tab.tabId} is not allowed in manual-allowlist mode; allow it in the Chrome extension popup first`
+    };
+  }
+  return { ok: true };
+}
 
 // ../protocol/dist/token-parser.js
 var ACTIVE_TAB_TOKEN = "$tab:active";
@@ -3853,12 +3881,12 @@ function extractDollarCompletionToken(textBeforeCursor, options) {
 function buildScopedCdpUrl(host, port, token, tabId) {
   return `ws://${host}:${port}/cdp/${encodeURIComponent(token)}/tab/${tabId}`;
 }
-function buildSessionName(tabId) {
-  return `pi-tab-${tabId}`;
+function buildSessionName(tabId, sessionKey) {
+  return sessionKey ? `pi-tab-${sessionKey}-${tabId}` : `pi-tab-${tabId}`;
 }
-function buildAgentBrowserPrefix(host, port, token, tabId) {
+function buildAgentBrowserPrefix(host, port, token, tabId, sessionKey) {
   const cdpUrl = buildScopedCdpUrl(host, port, token, tabId);
-  const session = buildSessionName(tabId);
+  const session = buildSessionName(tabId, sessionKey);
   return `agent-browser --cdp ${cdpUrl} --session ${session}`;
 }
 function extractTabIdsFromCommand(command) {
@@ -4526,7 +4554,6 @@ async function resolvePromptBrowserContext(prompt, relayClient, options) {
       warnings,
       contextText: formatBrowserContextMessage(
         mentions.map((mention) => ({ mention, attached: false, error: errMsg })),
-        relayClient.getConfig(),
         options
       )
     };
@@ -4547,7 +4574,7 @@ async function resolvePromptBrowserContext(prompt, relayClient, options) {
       hasMentions: true,
       resolved: resolved2,
       warnings,
-      contextText: formatBrowserContextMessage(resolved2, relayClient.getConfig(), options)
+      contextText: formatBrowserContextMessage(resolved2, options)
     };
   }
   const config = relayClient.getConfig();
@@ -4565,16 +4592,10 @@ async function resolvePromptBrowserContext(prompt, relayClient, options) {
       continue;
     }
     seenTabIds.add(tab.tabId);
-    if (tab.restricted) {
-      const error = `Chrome tab #${tab.tabId} (${tab.url}) is restricted: ${tab.restrictedReason ?? "browser policy"}.`;
-      warnings.push(error);
-      resolved.push({ mention, tab, attached: false, error });
-      continue;
-    }
-    if (status.authMode === "manual-allowlist" && !tab.allowed) {
-      const error = `Chrome tab #${tab.tabId} is not allowed in manual-allowlist mode. Enable it in the Chrome extension popup first.`;
-      warnings.push(error);
-      resolved.push({ mention, tab, attached: false, error });
+    const authorization = evaluateTabAuthorization(tab, { authMode: status.authMode });
+    if (!authorization.ok) {
+      warnings.push(authorization.message);
+      resolved.push({ mention, tab, attached: false, error: authorization.message });
       continue;
     }
     const attachRes = await relayClient.attachTab(tab.tabId);
@@ -4584,23 +4605,35 @@ async function resolvePromptBrowserContext(prompt, relayClient, options) {
       resolved.push({ mention, tab, attached: false, error });
       continue;
     }
-    const scopedToken = attachRes.cdpToken ?? config.token;
+    const scopedToken = attachRes.cdpToken;
+    if (!isCapabilityToken(scopedToken)) {
+      const error = "[UNAUTHORIZED] Relay did not return a per-tab capability token; refusing to use the master relay token.";
+      warnings.push(`Tab #${tab.tabId}: ${error}`);
+      resolved.push({ mention, tab, attached: false, error });
+      continue;
+    }
     options?.onTabReferenced?.(tab.tabId);
     resolved.push({
       mention,
       tab: attachRes.tab ?? { ...tab, attached: true },
       attached: true,
-      commandPrefix: buildAgentBrowserPrefix(config.host, config.port, scopedToken, tab.tabId)
+      commandPrefix: buildAgentBrowserPrefix(
+        config.host,
+        config.port,
+        scopedToken,
+        tab.tabId,
+        options?.sessionKey
+      )
     });
   }
   return {
     hasMentions: true,
     resolved,
     warnings,
-    contextText: formatBrowserContextMessage(resolved, config, options)
+    contextText: formatBrowserContextMessage(resolved, options)
   };
 }
-function formatBrowserContextMessage(resolved, config, options) {
+function formatBrowserContextMessage(resolved, options) {
   const lines = [
     "<browser_tabs_context>",
     "The user referenced live Chrome browser tab(s) using `$tab:<id>` mentions.",
@@ -4637,7 +4670,7 @@ function formatBrowserContextMessage(resolved, config, options) {
   lines.push(
     "",
     "Recommended `agent-browser` workflow:",
-    "1. Always include the exact tab command prefix (`--cdp <scoped-ws-url> --session pi-tab-<id>`) on every `agent-browser` call. The URL uses a short-lived capability token scoped strictly to that single tab.",
+    "1. Always include the exact tab command prefix (`--cdp <scoped-ws-url> --session <name>`) on every `agent-browser` call, using the `<name>` printed above. The URL uses a short-lived capability token scoped strictly to that single tab.",
     "2. Inspect interactive elements first: `<prefix> snapshot -i` (returns compact accessibility tree with `@e1`, `@e2`, ... refs).",
     '3. Interact using refs: `<prefix> click @e2`, `<prefix> fill @e3 "value"`, `<prefix> press Enter`, `<prefix> get text @e1`, `<prefix> eval "..."`.',
     "4. To visually inspect page layout or UI issues, capture a screenshot (`<prefix> screenshot <temp-path>.png`) and inspect the image with your `read` tool.",
@@ -4669,6 +4702,23 @@ import crypto from "node:crypto";
 import fs2 from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
+var RelayConfigError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "RelayConfigError";
+  }
+};
+function normalizeRelayHost(input) {
+  const raw = (input ?? "").trim().toLowerCase();
+  if (!raw) {
+    return DEFAULT_RELAY_HOST;
+  }
+  const host = raw === "localhost" ? DEFAULT_RELAY_HOST : raw;
+  if (!isLoopbackRelayHost(host)) {
+    throw new RelayConfigError(`Relay host must be a loopback address (${RELAY_LOOPBACK_HOSTS.join(", ")}); refusing to use "${input}"`);
+  }
+  return host;
+}
 function getDefaultRelayConfigDir() {
   const override = process.env.PI_BROWSER_RELAY_DIR?.trim();
   if (override) {
@@ -4721,7 +4771,7 @@ function ensureRelayConfig(options) {
   const envPort = process.env.PI_BROWSER_RELAY_PORT ? Number.parseInt(process.env.PI_BROWSER_RELAY_PORT, 10) : void 0;
   const envToken = process.env.PI_BROWSER_RELAY_TOKEN?.trim();
   const next = {
-    host: options?.host ?? existing?.host ?? DEFAULT_RELAY_HOST,
+    host: normalizeRelayHost(options?.host ?? existing?.host),
     port: options?.port ?? (envPort && Number.isInteger(envPort) ? envPort : void 0) ?? existing?.port ?? DEFAULT_RELAY_PORT,
     token: options?.token ?? envToken ?? existing?.token ?? generateAuthToken(),
     pid: existing?.pid,
@@ -4768,6 +4818,7 @@ var RelayClient = class {
   ws = null;
   reconnectTimer = null;
   closed = false;
+  epoch = 0;
   listeners;
   constructor(options) {
     this.configPath = options?.configPath ?? getDefaultRelayConfigPath();
@@ -4822,8 +4873,18 @@ var RelayClient = class {
       clearTimeout(timer);
     }
   }
-  async shutdownRunningRelay(tokenOverride) {
+  /**
+   * Ask a running relay to shut down.
+   *
+   * `epoch` is the caller's ownership token: a start/restart flow that has already been
+   * superseded must never kill the relay a newer flow just brought up, so the guard is
+   * re-checked right before the shutdown request leaves this process.
+   */
+  async shutdownRunningRelay(tokenOverride, epoch) {
+    const my = epoch ?? this.epoch;
+    if (!this.isCurrent(my)) return false;
     const health = await this.checkHealth(600);
+    if (!this.isCurrent(my)) return false;
     if (!health.ok) return true;
     const config = this.getConfig();
     const authToken = tokenOverride ?? config.token;
@@ -4860,12 +4921,15 @@ var RelayClient = class {
     return false;
   }
   async ensureRelayRunning(options) {
+    const my = this.epoch;
     this.config = ensureRelayConfig({ configPath: this.configPath });
     const cliPath = resolveRelayCliPath();
     const health = await this.checkHealth();
+    if (!this.isCurrent(my)) return false;
     if (health.ok) {
       if (options?.autoUpgrade !== false && cliPath && health.version && health.version !== PROTOCOL_VERSION) {
-        await this.shutdownRunningRelay();
+        await this.shutdownRunningRelay(void 0, my);
+        if (!this.isCurrent(my)) return false;
       } else {
         this.relayReachable = true;
         return true;
@@ -4875,6 +4939,7 @@ var RelayClient = class {
       this.relayReachable = false;
       return false;
     }
+    if (!this.isCurrent(my)) return false;
     try {
       const child = spawn2(
         process.execPath,
@@ -4893,6 +4958,7 @@ var RelayClient = class {
     const deadline = Date.now() + 4e3;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 150));
+      if (!this.isCurrent(my)) return false;
       const probe = await this.checkHealth(600);
       if (probe.ok) {
         this.relayReachable = true;
@@ -4902,47 +4968,54 @@ var RelayClient = class {
     this.relayReachable = false;
     return false;
   }
+  /** A start/restart flow owns the client only while its own epoch is still the newest one. */
+  isCurrent(epoch) {
+    return !this.closed && this.epoch === epoch;
+  }
   async start() {
+    const my = ++this.epoch;
     this.closed = false;
     const reachable = await this.ensureRelayRunning({ autoUpgrade: true });
-    if (this.closed) return false;
+    if (!this.isCurrent(my)) return false;
     if (reachable) {
       await this.refreshTabs().catch(() => {
       });
-      if (this.closed) return false;
+      if (!this.isCurrent(my)) return false;
     }
     this.connectEventStream();
     return reachable;
   }
   async restartRelay() {
+    const my = ++this.epoch;
     this.closed = false;
     this.closeEventStreamOnly();
-    await this.shutdownRunningRelay();
-    if (this.closed) return false;
+    await this.shutdownRunningRelay(void 0, my);
+    if (!this.isCurrent(my)) return false;
     const ok = await this.ensureRelayRunning({ autoUpgrade: false });
-    if (this.closed) return false;
+    if (!this.isCurrent(my)) return false;
     if (ok) {
       await this.refreshTabs().catch(() => {
       });
-      if (this.closed) return false;
+      if (!this.isCurrent(my)) return false;
       this.connectEventStream();
     }
     return ok;
   }
   async rotateTokenAndRestart() {
     const oldToken = this.getConfig().token;
+    const my = ++this.epoch;
     this.closed = false;
     this.closeEventStreamOnly();
-    await this.shutdownRunningRelay(oldToken);
+    await this.shutdownRunningRelay(oldToken, my);
     this.config = rotateRelayToken(this.configPath);
-    if (this.closed) {
+    if (!this.isCurrent(my)) {
       return { config: this.config, restarted: false };
     }
     const restarted = await this.ensureRelayRunning({ autoUpgrade: false });
-    if (restarted && !this.closed) {
+    if (restarted && this.isCurrent(my)) {
       await this.refreshTabs().catch(() => {
       });
-      if (!this.closed) {
+      if (this.isCurrent(my)) {
         this.connectEventStream();
       }
     }
@@ -5057,8 +5130,24 @@ var RelayClient = class {
   }
   async attachTab(tabId) {
     try {
-      const res = await this.apiRequest("POST", `/api/tabs/${tabId}/attach`);
-      return { ...res, ok: true };
+      const res = await this.apiRequest(
+        "POST",
+        `/api/tabs/${tabId}/attach`
+      );
+      if (!isCapabilityToken(res.cdpToken)) {
+        return {
+          ok: false,
+          errorCode: "UNAUTHORIZED",
+          error: "Relay did not return a per-tab capability token; refusing to fall back to the master relay token."
+        };
+      }
+      return {
+        ok: true,
+        tab: res.tab,
+        cdpToken: res.cdpToken,
+        cdpTokenExpiresAt: typeof res.cdpTokenExpiresAt === "number" ? res.cdpTokenExpiresAt : 0,
+        cdpUrl: typeof res.cdpUrl === "string" ? res.cdpUrl : ""
+      };
     } catch (err) {
       const errorCode = err?.errorCode ?? "INTERNAL_ERROR";
       const error = err instanceof Error ? err.message : String(err);
@@ -5081,6 +5170,7 @@ var RelayClient = class {
   }
   dispose() {
     this.closed = true;
+    this.epoch += 1;
     this.closeEventStreamOnly();
     this.tabs = [];
     this.status = null;
@@ -5090,9 +5180,9 @@ var RelayClient = class {
 
 // src/index.ts
 var AGENT_BROWSER_NEG_CACHE_MS = 3e4;
-function cleanupAgentBrowserSession(tabId) {
+function spawnAgentBrowserSessionClose(sessionName) {
   try {
-    const child = spawn3("agent-browser", ["--session", buildSessionName(tabId), "close"], {
+    const child = spawn3("agent-browser", ["--session", sessionName, "close"], {
       detached: true,
       stdio: "ignore",
       windowsHide: true
@@ -5103,10 +5193,16 @@ function cleanupAgentBrowserSession(tabId) {
   } catch {
   }
 }
-function piBrowserTabsExtension(pi) {
+function piBrowserTabsExtension(pi, deps) {
+  const sessionKey = crypto2.randomBytes(4).toString("hex");
+  const closeAgentBrowserSession = deps?.closeAgentBrowserSession ?? spawnAgentBrowserSessionClose;
+  const cleanupAgentBrowserSession = (tabId) => {
+    closeAgentBrowserSession(buildSessionName(tabId, sessionKey));
+  };
   let activeCtx = null;
   let enabled = false;
   let sessionBound = false;
+  let generation = 0;
   let enableInFlight = null;
   let agentBrowserCheckCache = null;
   const tabMruMap = /* @__PURE__ */ new Map();
@@ -5141,7 +5237,7 @@ function piBrowserTabsExtension(pi) {
     return agentBrowserCheckCache;
   };
   let statusUi;
-  const relayClient = new RelayClient({
+  const relayClient = deps?.relayClient ?? new RelayClient({
     listeners: {
       onStatusChange: (status, reachable) => {
         if (enabled) {
@@ -5176,31 +5272,33 @@ function piBrowserTabsExtension(pi) {
         statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
         return relayClient.isRelayReachable();
       }
-      if (enableInFlight) {
-        return enableInFlight;
+      const pending = enableInFlight;
+      if (pending) {
+        return pending.promise;
       }
       enabled = true;
+      const my = ++generation;
       statusUi.setEnabled(true);
       statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
-      let run = null;
-      run = (async () => {
+      const promise = (async () => {
         try {
           const reachable = await relayClient.start();
-          if (!enabled) {
+          if (!enabled || my !== generation) {
             return false;
           }
           statusUi.update(relayClient.getStatus(), relayClient.isRelayReachable());
           return reachable;
         } finally {
-          if (enableInFlight === run) {
+          if (enableInFlight?.generation === my) {
             enableInFlight = null;
           }
         }
       })();
-      enableInFlight = run;
-      return run;
+      enableInFlight = { generation: my, promise };
+      return promise;
     },
     disable: () => {
+      generation += 1;
       enabled = false;
       enableInFlight = null;
       cleanupUsedAgentBrowserSessions();
@@ -5241,7 +5339,8 @@ function piBrowserTabsExtension(pi) {
     const ab = await checkAgentBrowser();
     const result = await resolvePromptBrowserContext(event.prompt, relayClient, {
       agentBrowserInstalled: ab.installed,
-      onTabReferenced: markTabUsed
+      onTabReferenced: markTabUsed,
+      sessionKey
     });
     if (!result.hasMentions || !result.contextText) {
       return;
@@ -5280,16 +5379,19 @@ ${result.warnings.join("\n")}`, "warning");
     }
     const tabIds = extractTabIdsFromCommand(command);
     if (tabIds.length === 0) return;
+    const my = generation;
     const status = relayClient.getStatus();
     if (status?.extensionConnected && status.authMode === "on-demand") {
       for (const tabId of tabIds) {
-        markTabUsed(tabId);
         await relayClient.attachTab(tabId).catch(() => {
         });
+        if (!enabled || my !== generation) return;
+        markTabUsed(tabId);
       }
     }
   });
   pi.on("session_shutdown", async () => {
+    generation += 1;
     enabled = false;
     enableInFlight = null;
     sessionBound = false;

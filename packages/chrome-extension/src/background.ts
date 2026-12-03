@@ -340,18 +340,13 @@ async function attachTab(tabId: number): Promise<{ tabId: number; targetInfo: Cd
   const tab = await chrome.tabs.get(tabId);
   const info = chromeTabToTabInfo(tab);
   if (!info) {
-    throw Object.assign(new Error(`Tab ${tabId} not found`), { errorCode: "TAB_NOT_FOUND" as ErrorCode });
+    throw Object.assign(new Error(`Tab ${tabId} not found`), { errorCode: "TAB_NOT_FOUND" });
   }
-  if (info.restricted) {
-    throw Object.assign(new Error(`Tab ${tabId} is restricted: ${info.restrictedReason ?? info.url}`), {
-      errorCode: "TAB_RESTRICTED" as ErrorCode,
-    });
-  }
-  if (settings.authMode === "manual-allowlist" && !allowedTabIds.has(tabId)) {
-    throw Object.assign(
-      new Error(`Tab ${tabId} is not authorized in manual-allowlist mode`),
-      { errorCode: "TAB_NOT_ALLOWED" as ErrorCode },
-    );
+  // Mounting a tab is an authorization decision, so it goes through the same shared policy
+  // the Relay uses instead of restating the blocklist/allowlist rules here.
+  const authorization = evaluateTabAuthorization(info, settings);
+  if (!authorization.ok) {
+    throw Object.assign(new Error(authorization.message), { errorCode: authorization.code });
   }
 
   // Verify live attachment before calling chrome.debugger.attach
@@ -435,14 +430,14 @@ async function handleRpcRequest(req: RelayToExtRpcRequest): Promise<void> {
         const liveInfo = chromeTabToTabInfo(liveTab);
         if (!liveInfo) {
           throw Object.assign(new Error(`Tab ${tabId} not found`), {
-            errorCode: "TAB_NOT_FOUND" as ErrorCode,
+            errorCode: "TAB_NOT_FOUND",
           });
         }
         const authorization = evaluateTabAuthorization(liveInfo, settings);
         if (!authorization.ok) {
           await detachTab(tabId);
           throw Object.assign(new Error(authorization.message), {
-            errorCode: authorization.code as ErrorCode,
+            errorCode: authorization.code,
           });
         }
 

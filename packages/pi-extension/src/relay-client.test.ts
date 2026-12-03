@@ -1,10 +1,32 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { TabInfo } from "@pi-browser-tabs/protocol";
+import { PROTOCOL_VERSION, type TabInfo } from "@pi-browser-tabs/protocol";
 import { writeRelayConfig } from "@pi-browser-tabs/relay-server";
 import { RelayClient } from "./relay-client.js";
+
+// Spawning a real relay daemon from a unit test would bind a real port; the seam under test
+// is the epoch guard, not process supervision.
+vi.mock("node:child_process", () => ({
+  spawn: vi.fn(() => ({ unref: () => {} })),
+}));
+
+async function waitFor(predicate: () => boolean, message: string, ms = 2_000): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > ms) throw new Error(`Timed out waiting for ${message}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
 
 const attachedTab: TabInfo = {
   tabId: 142,
@@ -101,6 +123,75 @@ describe("RelayClient.attachTab capability enforcement", () => {
     gates[0]!(true);
     await expect(staleStart).resolves.toBe(false);
     expect(connectSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("never lets a superseded enable shut down the relay a newer enable just started", async () => {
+    const relayClient = createClient();
+    const fetchSpy = vi.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.endsWith("/api/tabs")) {
+        return jsonResponse({ tabs: [], status: { authMode: "on-demand" } });
+      }
+      return jsonResponse({ ok: true });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.spyOn(relayClient, "connectEventStream").mockImplementation(() => {});
+
+    let releaseStaleProbe: (() => void) | null = null;
+    let probeCalls = 0;
+    vi.spyOn(relayClient, "checkHealth").mockImplementation(async () => {
+      probeCalls += 1;
+      // 1st probe: the first enable sees a relay from an older protocol version and decides
+      // to hot-upgrade it. 2nd probe: the re-check inside shutdownRunningRelay, which is
+      // exactly the window where /browser off + on used to let the stale flow kill the new relay.
+      if (probeCalls <= 2) {
+        if (probeCalls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseStaleProbe = resolve;
+          });
+        }
+        return { ok: true, version: "0.1.0-stale", pid: 4242 };
+      }
+      return { ok: true, version: PROTOCOL_VERSION };
+    });
+
+    const stale = relayClient.ensureRelayRunning({ autoUpgrade: true });
+    await waitFor(() => releaseStaleProbe !== null, "the stale flow to reach its shutdown probe");
+
+    // /browser off then /browser on: the newest epoch owns the client from here on.
+    relayClient.dispose();
+    await expect(relayClient.start()).resolves.toBe(true);
+
+    releaseStaleProbe!();
+    await expect(stale).resolves.toBe(false);
+
+    const shutdownPosts = fetchSpy.mock.calls
+      .map(([input]) => String(input))
+      .filter((url) => url.endsWith("/api/shutdown"));
+    expect(shutdownPosts).toEqual([]);
+  });
+
+  it("does not spawn a relay from a flow a newer enable superseded", async () => {
+    const relayClient = createClient();
+    let releaseProbe: (() => void) | null = null;
+    vi.spyOn(relayClient, "checkHealth").mockImplementation(async () => {
+      if (!releaseProbe) {
+        await new Promise<void>((resolve) => {
+          releaseProbe = resolve;
+        });
+      }
+      return { ok: false };
+    });
+    vi.mocked(spawn).mockClear();
+
+    const stale = relayClient.ensureRelayRunning({ autoUpgrade: false });
+    await waitFor(() => releaseProbe !== null, "the stale flow to start probing");
+
+    relayClient.dispose();
+    releaseProbe!();
+
+    await expect(stale).resolves.toBe(false);
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
   });
 
   it("accepts a per-tab capability token response", async () => {

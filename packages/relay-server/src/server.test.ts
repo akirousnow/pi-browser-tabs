@@ -267,6 +267,25 @@ describe("Relay Server + Scoped CDP Router", () => {
     }
   });
 
+  /**
+   * Attach a tab, open a scoped CDP socket for it and mount it through Target.setAutoAttach,
+   * so a test starts from "authorized and drivable" in one line.
+   */
+  async function setupScopedClient(port: number, token: string, tabId: number) {
+    const attach = await attachTab(port, token, tabId);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
+      .params.sessionId as string;
+    return { cdp, rootSessionId, cdpToken: attach.cdpToken };
+  }
+
   it("enforces Origin & token auth and isolates Scoped CDP to the requested tab", async () => {
     const token = "test-secret-token-1234567890";
     relay = await createRelayServer({
@@ -711,20 +730,10 @@ describe("Relay Server + Scoped CDP Router", () => {
     });
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
+    expect(ext.attachCalls).toEqual([]);
 
-    const attach = await attachTab(relay.port, token, 101);
+    const { cdp, rootSessionId, cdpToken } = await setupScopedClient(relay.port, token, 101);
     expect(ext.attachCalls).toEqual([101]);
-
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
-    await cdp.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
-    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
-      .params.sessionId as string;
     const before = await cdp.send("Runtime.evaluate", { expression: "document.title" }, rootSessionId);
     expect(before.result.value).toBe("ok:101");
     const commandsBeforeDetach = ext.receivedCommands.length;
@@ -752,7 +761,7 @@ describe("Relay Server + Scoped CDP Router", () => {
 
     // Revocation also invalidates the capability token for brand new connections.
     await expect(
-      waitForOpen(new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, attach.cdpToken, 101))),
+      waitForOpen(new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, cdpToken, 101))),
     ).rejects.toThrow();
   });
 
@@ -770,19 +779,9 @@ describe("Relay Server + Scoped CDP Router", () => {
     });
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
-    const attach = await attachTab(relay.port, token, 101);
+    const { cdp, rootSessionId } = await setupScopedClient(relay.port, token, 101);
 
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
-    await cdp.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
-    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
-      .params.sessionId as string;
-
+    // The grant TTL has to actually elapse; there is no side effect to poll for.
     await sleep(80);
 
     await expect(
@@ -824,6 +823,129 @@ describe("Relay Server + Scoped CDP Router", () => {
     expect(closeInfo.reason).toContain("CAP_EXPIRED");
   });
 
+  it("re-validates the primary tab's grant on popup-only session commands", async () => {
+    const token = "popup_grant_recheck_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+      capTokenTtlMs: 40,
+      // Keep the idle reaper out of the way: this case asserts the per-message gate.
+      idleCheckIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const { cdp } = await setupScopedClient(relay.port, token, 101);
+
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(303, { openerTabId: 101, title: "OAuth Popup", url: "https://oauth.example/login" }),
+    });
+    await waitUntil(() => ext.attachCalls.includes(303), "the popup to auto-attach");
+    const popup = await cdp.send("Target.attachToTarget", { targetId: "tab-303" });
+    const popupSessionId = popup.sessionId as string;
+    const before = await cdp.send("Runtime.evaluate", { expression: "1" }, popupSessionId);
+    expect(before.result.value).toBe("ok:303");
+
+    // The grant that admitted this socket expires while the client only ever talks to the
+    // popup; the 30s reaper is disabled, so only the per-message gate can notice.
+    await sleep(80);
+
+    await expect(
+      cdp.send("Runtime.evaluate", { expression: "1" }, popupSessionId),
+    ).rejects.toThrow(/UNAUTHORIZED/);
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      1_000,
+      "scoped CDP socket stayed open after the primary tab's grant expired",
+    );
+    expect(closeInfo.code).toBe(4403);
+  });
+
+  it("re-mounts a tab whose capability grant expired instead of reusing the old debugger session", async () => {
+    const token = "cap_expiry_remount_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+      capTokenTtlMs: 30,
+      idleCheckIntervalMs: 10,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+    expect(ext.attachCalls).toEqual([101]);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await withTimeout(
+      cdp.closed,
+      2_000,
+      "idle reaper did not close the scoped socket of an expired grant",
+    );
+
+    // Expiry is a full revocation: the mount is gone and Chrome is asked to detach, so the
+    // debugger session cannot outlive the grant.
+    await waitUntil(() => ext.detachCalls.includes(101), "the relay to detach the expired tab");
+    const statusRes = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(((await statusRes.json()) as RelayStatus).attachedTabIds).toEqual([]);
+
+    // Re-attaching must mount the tab again rather than reusing the still-open session.
+    await attachTab(relay.port, token, 101);
+    expect(ext.attachCalls).toEqual([101, 101]);
+  });
+
+  it("stops forwarding debugger events to a socket whose authorization was revoked", async () => {
+    const token = "revoked_events_token_1234567890";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const { cdp, rootSessionId } = await setupScopedClient(relay.port, token, 101);
+
+    await cdp.send("Runtime.evaluate", { expression: "1" }, rootSessionId);
+    ext.send({
+      type: "debugger.event",
+      tabId: 101,
+      method: "Runtime.consoleAPICalled",
+      params: { type: "log" },
+    });
+    await waitUntil(
+      () => cdp.events.some((e) => e.method === "Runtime.consoleAPICalled"),
+      "the debugger event to be forwarded",
+    );
+
+    const detachRes = await fetch(`http://127.0.0.1:${relay.port}/api/tabs/101/detach`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(detachRes.status).toBe(200);
+    await withTimeout(cdp.closed, 1_000, "scoped CDP socket stayed open after the tab was detached");
+
+    const eventsAtRevocation = cdp.events.length;
+    ext.send({
+      type: "debugger.event",
+      tabId: 101,
+      method: "Runtime.consoleAPICalled",
+      params: { type: "warning" },
+    });
+    // Negative assertion: nothing can be awaited here, so a bounded window is the only check.
+    await sleep(50);
+    expect(cdp.events.length).toBe(eventsAtRevocation);
+  });
+
   it("closes scoped CDP clients when chrome.debugger detaches", async () => {
     const token = "debugger_detached_token_1234567890";
     relay = await createRelayServer({
@@ -835,16 +957,7 @@ describe("Relay Server + Scoped CDP Router", () => {
     });
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
-    const attach = await attachTab(relay.port, token, 101);
-
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
-    await cdp.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
+    const { cdp } = await setupScopedClient(relay.port, token, 101);
 
     ext.send({ type: "debugger.detached", tabId: 101, reason: "canceled_by_user" });
 
@@ -872,18 +985,7 @@ describe("Relay Server + Scoped CDP Router", () => {
     });
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
-    const attach = await attachTab(relay.port, token, 101);
-
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
-    await cdp.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
-    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
-      .params.sessionId as string;
+    const { cdp, rootSessionId } = await setupScopedClient(relay.port, token, 101);
 
     // A popup opened by the authorized tab joins the scope and is drivable.
     ext.send({
@@ -912,7 +1014,13 @@ describe("Relay Server + Scoped CDP Router", () => {
         restrictedReason: "Blocked domain (bank.example)",
       }),
     });
-    await sleep(50);
+    await waitUntil(
+      () =>
+        cdp.events.some(
+          (e) => e.method === "Target.detachedFromTarget" && e.params?.targetId === "tab-303",
+        ),
+      "the revoked popup to be detached",
+    );
 
     await expect(
       cdp.send("Runtime.evaluate", { expression: "1" }, popupSessionId),
@@ -992,6 +1100,38 @@ describe("Relay Server + Scoped CDP Router", () => {
     expect(ext.createCalls).toEqual(["https://example.com"]);
   });
 
+  it("applies the per-tab authorization gate to the global CDP scope too", async () => {
+    const token = "global_scope_gate_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(
+      relay.port,
+      token,
+      [makeTab(101, { allowed: true, active: true }), makeTab(202, { title: "Unlisted" })],
+      { authMode: "manual-allowlist" },
+    );
+    openSockets.push(ext.ws);
+
+    const global = createCdpClient(`ws://127.0.0.1:${relay.port}/cdp/${token}/all`);
+    openSockets.push(global.ws);
+    await global.ready;
+
+    // The global scope carries no per-tab grant, yet the relay must still refuse a tab the
+    // policy forbids instead of leaving only the extension's own re-check in the way.
+    await expect(global.send("Target.getTargetInfo", { targetId: "tab-202" })).rejects.toThrow(
+      /TAB_NOT_ALLOWED/,
+    );
+
+    // The tab the user allowed stays readable, so the gate is not a blanket refusal.
+    const allowed = await global.send("Target.getTargetInfo", { targetId: "tab-101" });
+    expect(allowed.targetInfo.targetId).toBe("tab-101");
+  });
+
   it("keeps restricted popups out of scope and out of target discovery", async () => {
     const token = "restricted_popup_token_1234567890";
     relay = await createRelayServer({
@@ -1004,10 +1144,7 @@ describe("Relay Server + Scoped CDP Router", () => {
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
 
-    const attach = await attachTab(relay.port, token, 101);
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
+    const { cdp } = await setupScopedClient(relay.port, token, 101);
     await cdp.send("Target.setDiscoverTargets", { discover: true });
 
     // Opened by the in-scope tab, but it hits the blocked-domain list: it must not enroll.
@@ -1021,7 +1158,7 @@ describe("Relay Server + Scoped CDP Router", () => {
         restrictedReason: "Blocked domain (bank.example)",
       }),
     });
-    await sleep(50);
+    await waitUntil(() => relay!.extHub.getTab(555) !== undefined, "the restricted popup to arrive");
 
     expect(
       cdp.events.some(
@@ -1048,15 +1185,7 @@ describe("Relay Server + Scoped CDP Router", () => {
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
 
-    const attach = await attachTab(relay.port, token, 101);
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
-    await cdp.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
+    const { cdp } = await setupScopedClient(relay.port, token, 101);
     expect(ext.attachCalls).toEqual([101]);
 
     // Chrome often reports the popup before it knows its openerTabId.
@@ -1064,7 +1193,7 @@ describe("Relay Server + Scoped CDP Router", () => {
       type: "tab.updated",
       tab: makeTab(777, { title: "OAuth Popup", url: "https://oauth.example/login" }),
     });
-    await sleep(30);
+    await waitUntil(() => relay!.extHub.getTab(777) !== undefined, "the popup to be ingested");
     expect(ext.attachCalls).toEqual([101]);
 
     ext.send({
@@ -1075,7 +1204,7 @@ describe("Relay Server + Scoped CDP Router", () => {
         url: "https://oauth.example/login",
       }),
     });
-    await sleep(80);
+    await waitUntil(() => ext.attachCalls.includes(777), "the popup to auto-attach");
 
     expect(ext.attachCalls).toContain(777);
     expect(
@@ -1113,7 +1242,15 @@ describe("Relay Server + Scoped CDP Router", () => {
         url: "https://oauth.example/login",
       }),
     });
-    await sleep(60);
+    // Both emissions happen synchronously in the same message handler, so once the target is
+    // announced the duplicate has already been processed.
+    await waitUntil(
+      () =>
+        cdp.events.some(
+          (e) => e.method === "Target.targetCreated" && e.params?.targetInfo?.targetId === "tab-303",
+        ),
+      "the popup target to be announced",
+    );
 
     const popupEvents = cdp.events.filter((e) => e.params?.targetInfo?.targetId === "tab-303");
     expect(popupEvents.filter((e) => e.method === "Target.targetCreated")).toHaveLength(1);
@@ -1131,17 +1268,7 @@ it("revokes an attached tab when it navigates to a blocked domain", async () => 
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
 
-    const attach = await attachTab(relay.port, token, 101);
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
-    await cdp.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
-    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
-      .params.sessionId as string;
+    const { cdp, rootSessionId, cdpToken } = await setupScopedClient(relay.port, token, 101);
     const before = await cdp.send("Runtime.evaluate", { expression: "document.title" }, rootSessionId);
     expect(before.result.value).toBe("ok:101");
     const commandsBeforeNavigation = ext.receivedCommands.length;
@@ -1180,7 +1307,7 @@ it("revokes an attached tab when it navigates to a blocked domain", async () => 
 
     // The capability token minted before the navigation is gone with the grant.
     await expect(
-      waitForOpen(new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, attach.cdpToken, 101))),
+      waitForOpen(new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, cdpToken, 101))),
     ).rejects.toThrow();
   });
 
@@ -1202,24 +1329,12 @@ it("revokes an attached tab when it navigates to a blocked domain", async () => 
     openSockets.push(ext.ws);
 
     // Both tabs mount happily while the policy is on-demand.
-    const unlisted = createCdpClient((await attachTab(relay.port, token, 101)).cdpUrl);
-    openSockets.push(unlisted.ws);
-    await unlisted.ready;
-    await unlisted.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
-    const listed = createCdpClient((await attachTab(relay.port, token, 202)).cdpUrl);
-    openSockets.push(listed.ws);
-    await listed.ready;
-    await listed.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
-    const listedSession = listed.events.find((e) => e.method === "Target.attachedToTarget")!
-      .params.sessionId as string;
+    const { cdp: unlisted } = await setupScopedClient(relay.port, token, 101);
+    const { cdp: listed, rootSessionId: listedSession } = await setupScopedClient(
+      relay.port,
+      token,
+      202,
+    );
     const commandsBeforeTightening = ext.receivedCommands.length;
 
     // The user switches to manual-allowlist: only tab 202 was ever allowed.
@@ -1273,16 +1388,7 @@ it("revokes attached tabs when the blocklist tightens", async () => {
     });
     const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
     openSockets.push(ext.ws);
-    const attach = await attachTab(relay.port, token, 101);
-
-    const cdp = createCdpClient(attach.cdpUrl);
-    openSockets.push(cdp.ws);
-    await cdp.ready;
-    await cdp.send("Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
+    const { cdp } = await setupScopedClient(relay.port, token, 101);
 
     // The user adds the mounted site to the blocklist. The extension re-syncs every tab with
     // freshly computed restriction flags, which is how the tightening reaches the relay.

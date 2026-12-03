@@ -43,8 +43,21 @@ export interface DebuggerEventPayload {
 /**
  * Why a tab stopped being operable. Emitted through `authorizationRevoked` so `CdpRouter`
  * can drop live CDP sessions instead of letting them outlive their authorization.
+ *
+ * Only the reasons a real revocation can carry belong here: the two failures the shared
+ * policy can produce, the lifecycle events that unmount a tab, and grant expiry. A code such
+ * as `CDP_ERROR` or `TIMEOUT` never revokes anything, so listing it would be a lie.
  */
-export type AuthorizationRevocationReason = ErrorCode | "CAP_EXPIRED";
+export type AuthorizationRevocationReason =
+  | Extract<
+      ErrorCode,
+      | "EXTENSION_DISCONNECTED"
+      | "TAB_NOT_FOUND"
+      | "DEBUGGER_DETACHED"
+      | "TAB_RESTRICTED"
+      | "TAB_NOT_ALLOWED"
+    >
+  | "CAP_EXPIRED";
 
 export interface AuthorizationRevokedPayload {
   tabId: number;
@@ -235,6 +248,8 @@ export class ExtHub extends EventEmitter {
     reason: AuthorizationRevocationReason,
     wasMounted: boolean,
   ): void {
+    const tab = this.tabs.get(tabId);
+    if (tab) tab.attached = false;
     this.lastActivityAt.delete(tabId);
     this.revokeTabAuthorization(tabId, reason);
     this.emit("tabsChanged", this.getTabs());
@@ -253,7 +268,6 @@ export class ExtHub extends EventEmitter {
         { tab, policy: this.policy },
       );
       if (!loss) continue;
-      tab.attached = false;
       this.revokeLostAuthorization(tab.tabId, loss, true);
     }
   }
@@ -622,28 +636,17 @@ export class ExtHub extends EventEmitter {
     if (!tab) {
       throw new RelayRpcError("TAB_NOT_FOUND", `Chrome tab ${tabId} not found or already closed`);
     }
-    if (tab.restricted) {
-      throw new RelayRpcError(
-        "TAB_RESTRICTED",
-        `Chrome tab ${tabId} is restricted: ${tab.restrictedReason ?? tab.url}`,
-      );
-    }
-    if (this.policy.authMode === "manual-allowlist" && !tab.allowed) {
-      throw new RelayRpcError(
-        "TAB_NOT_ALLOWED",
-        `Chrome tab ${tabId} is not allowed in manual-allowlist mode. Enable it in the Chrome extension popup first.`,
-      );
+    // The decision itself lives in the shared policy so the Relay and the Chrome extension
+    // cannot drift apart; this method only maps the failure onto the Relay's error channel.
+    const authorization = evaluateTabAuthorization(tab, this.policy);
+    if (!authorization.ok) {
+      throw new RelayRpcError(authorization.code, authorization.message);
     }
     return tab;
   }
 
-  /** Mounting a tab requires the same authorization as driving it. */
-  assertTabAttachable(tabId: number): TabInfo {
-    return this.assertTabOperable(tabId);
-  }
-
   async ensureAttached(tabId: number): Promise<CdpTargetInfo> {
-    const tab = this.assertTabAttachable(tabId);
+    const tab = this.assertTabOperable(tabId);
     this.touchTabActivity(tabId);
 
     if (tab.attached) {
@@ -756,12 +759,17 @@ export class ExtHub extends EventEmitter {
     void this.reapIdleAttachedTabs();
   }
 
-  /** Idle timer pass: expired grants must lose their live connections, not only new ones. */
+  /**
+   * Idle timer pass: an expired grant is a full revocation, not just a deleted token. The
+   * mount has to go with it, otherwise `POST /attach` would see `attached: true` and reuse
+   * the still-open `chrome.debugger` session instead of mounting the tab again.
+   */
   private reapExpiredCapGrants(): void {
     const now = Date.now();
     for (const [tabId, entry] of [...this.tabCapTokens]) {
       if (entry.expiresAt > now) continue;
-      this.revokeTabAuthorization(tabId, "CAP_EXPIRED");
+      const wasMounted = this.tabs.get(tabId)?.attached ?? false;
+      this.revokeLostAuthorization(tabId, "CAP_EXPIRED", wasMounted);
     }
   }
 
