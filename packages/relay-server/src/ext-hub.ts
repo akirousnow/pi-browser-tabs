@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { WebSocket } from "ws";
 import {
+  CAP_TOKEN_PREFIX,
   DEFAULT_CAP_TOKEN_TTL_MS,
   PROTOCOL_VERSION,
   normalizeAuthorizationPolicy,
@@ -118,7 +119,7 @@ export class ExtHub extends EventEmitter {
       existing.expiresAt = now + this.capTokenTtlMs;
       return { token: existing.token, expiresAt: existing.expiresAt };
     }
-    const token = `cap_${crypto.randomBytes(18).toString("base64url")}`;
+    const token = `${CAP_TOKEN_PREFIX}${crypto.randomBytes(18).toString("base64url")}`;
     const expiresAt = now + this.capTokenTtlMs;
     this.tabCapTokens.set(tabId, { token, expiresAt });
     return { token, expiresAt };

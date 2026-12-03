@@ -1,7 +1,4 @@
-import {
-  DEFAULT_IDLE_DETACH_MINUTES,
-  type AuthorizationPolicy,
-} from "./types.js";
+import { DEFAULT_IDLE_DETACH_MINUTES, type AuthorizationPolicy } from "./types.js";
 
 /**
  * Hosts the local Relay is willing to bind.
@@ -14,6 +11,13 @@ export const RELAY_LOOPBACK_HOSTS = ["127.0.0.1"] as const;
 
 export function isLoopbackRelayHost(host: string): boolean {
   return (RELAY_LOOPBACK_HOSTS as readonly string[]).includes(host);
+}
+
+/** Prefix of the short-lived per-tab capability token issued by the Relay. */
+export const CAP_TOKEN_PREFIX = "cap_";
+
+export function isCapabilityToken(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith(CAP_TOKEN_PREFIX);
 }
 
 /**
