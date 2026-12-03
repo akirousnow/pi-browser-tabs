@@ -28,6 +28,8 @@ export async function resolvePromptBrowserContext(
   options?: {
     agentBrowserInstalled?: boolean;
     onTabReferenced?: (tabId: number) => void;
+    /** Per-Pi-session key that scopes the `agent-browser` session name. */
+    sessionKey?: string;
   },
 ): Promise<BrowserContextBuildResult> {
   const mentions = parseTabMentions(prompt);
@@ -140,7 +142,13 @@ export async function resolvePromptBrowserContext(
       mention,
       tab: attachRes.tab ?? { ...tab, attached: true },
       attached: true,
-      commandPrefix: buildAgentBrowserPrefix(config.host, config.port, scopedToken, tab.tabId),
+      commandPrefix: buildAgentBrowserPrefix(
+        config.host,
+        config.port,
+        scopedToken,
+        tab.tabId,
+        options?.sessionKey,
+      ),
     });
   }
 
@@ -195,7 +203,7 @@ export function formatBrowserContextMessage(
   lines.push(
     "",
     "Recommended `agent-browser` workflow:",
-    "1. Always include the exact tab command prefix (`--cdp <scoped-ws-url> --session pi-tab-<id>`) on every `agent-browser` call. The URL uses a short-lived capability token scoped strictly to that single tab.",
+    "1. Always include the exact tab command prefix (`--cdp <scoped-ws-url> --session <name>`) on every `agent-browser` call, using the `<name>` printed above. The URL uses a short-lived capability token scoped strictly to that single tab.",
     "2. Inspect interactive elements first: `<prefix> snapshot -i` (returns compact accessibility tree with `@e1`, `@e2`, ... refs).",
     "3. Interact using refs: `<prefix> click @e2`, `<prefix> fill @e3 \"value\"`, `<prefix> press Enter`, `<prefix> get text @e1`, `<prefix> eval \"...\"`.",
     "4. To visually inspect page layout or UI issues, capture a screenshot (`<prefix> screenshot <temp-path>.png`) and inspect the image with your `read` tool.",

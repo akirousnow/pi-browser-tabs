@@ -203,17 +203,27 @@ export function buildScopedCdpHttpUrl(host: string, port: number, token: string,
 
 /**
  * Build deterministic `agent-browser` session name for a Chrome tab.
+ *
+ * `sessionKey` scopes the name to one Pi session, so two Pi sessions driving the same Chrome tab
+ * never share an `agent-browser` session and closing one bridge cannot kill the other's session.
+ * Omitting it keeps the legacy per-tab name.
  */
-export function buildSessionName(tabId: number): string {
-  return `pi-tab-${tabId}`;
+export function buildSessionName(tabId: number, sessionKey?: string): string {
+  return sessionKey ? `pi-tab-${sessionKey}-${tabId}` : `pi-tab-${tabId}`;
 }
 
 /**
  * Build canonical `agent-browser` CLI command prefix for a tab (no shell-special quoting required).
  */
-export function buildAgentBrowserPrefix(host: string, port: number, token: string, tabId: number): string {
+export function buildAgentBrowserPrefix(
+  host: string,
+  port: number,
+  token: string,
+  tabId: number,
+  sessionKey?: string,
+): string {
   const cdpUrl = buildScopedCdpUrl(host, port, token, tabId);
-  const session = buildSessionName(tabId);
+  const session = buildSessionName(tabId, sessionKey);
   return `agent-browser --cdp ${cdpUrl} --session ${session}`;
 }
 

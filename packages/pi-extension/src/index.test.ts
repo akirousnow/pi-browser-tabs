@@ -18,6 +18,8 @@ import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import {
   PROTOCOL_VERSION,
   type ExtToRelayMessage,
+  type RelayConfigFile,
+  type RelayStatus,
   type RelayToExtMessage,
   type TabInfo,
 } from "@pi-browser-tabs/protocol";
@@ -35,6 +37,7 @@ vi.mock("@earendil-works/pi-tui", () => ({
 }));
 
 import piBrowserTabsExtension from "./index.js";
+import type { RelayAttachResponse, RelayClient } from "./relay-client.js";
 
 function createMockPiHost() {
   const busListeners = new Map<string, Array<(data: unknown) => void>>();
@@ -323,5 +326,162 @@ describe("piBrowserTabsExtension opt-in activation via /browser", () => {
 
     await host.runBrowserCommand("status");
     expect(host.notifications.at(-1)?.message).toContain("未开启");
+  });
+});
+
+const fakeRelayStatus: RelayStatus = {
+  version: PROTOCOL_VERSION,
+  host: "127.0.0.1",
+  port: 19222,
+  pid: 4242,
+  extensionConnected: true,
+  extensionId: "mock-ext",
+  tabCount: 1,
+  attachedTabIds: [142],
+  authMode: "on-demand",
+  blockedDomains: [],
+  idleDetachMinutes: 10,
+};
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function createFakeRelayClient(configPath: string) {
+  const config: RelayConfigFile = {
+    host: "127.0.0.1",
+    port: 19222,
+    token: "fake_relay_token_123456",
+    updatedAt: Date.now(),
+  };
+  return {
+    start: async () => true,
+    ensureRelayRunning: async () => true,
+    refreshTabs: async () => ({ tabs: [] as TabInfo[], status: fakeRelayStatus }),
+    attachTab: async (): Promise<RelayAttachResponse> => ({
+      ok: true,
+      cdpToken: "cap_fake",
+      cdpTokenExpiresAt: 0,
+      cdpUrl: "",
+    }),
+    detachTab: async () => true,
+    detachAll: async () => [] as number[],
+    restartRelay: async () => true,
+    rotateTokenAndRestart: async () => ({ config, restarted: true }),
+    connectEventStream: () => {},
+    dispose: () => {},
+    getConfig: () => config,
+    getConfigPath: () => configPath,
+    getTabs: () => [] as TabInfo[],
+    getStatus: () => fakeRelayStatus,
+    getActiveTab: () => undefined,
+    isRelayReachable: () => true,
+    getBaseHttpUrl: () => "http://127.0.0.1:19222",
+  };
+}
+
+type FakeRelayClient = ReturnType<typeof createFakeRelayClient>;
+
+describe("piBrowserTabsExtension session lifecycle", () => {
+  const hosts: Array<ReturnType<typeof createMockPiHost>> = [];
+  const tmpDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const host of hosts) {
+      await host.emitSessionShutdown();
+    }
+    hosts.length = 0;
+    for (const dir of tmpDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    tmpDirs.length = 0;
+  });
+
+  function setup(configure?: (relay: FakeRelayClient) => void) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-browser-session-"));
+    tmpDirs.push(tmpDir);
+    const host = createMockPiHost();
+    hosts.push(host);
+    const relay = createFakeRelayClient(path.join(tmpDir, "config.json"));
+    configure?.(relay);
+    const closed: string[] = [];
+    piBrowserTabsExtension(host.pi, {
+      relayClient: relay as unknown as RelayClient,
+      closeAgentBrowserSession: (sessionName) => closed.push(sessionName),
+    });
+    return { host, relay, closed };
+  }
+
+  const tabCommand = "agent-browser --cdp ws://127.0.0.1:19222/cdp/cap_fake/tab/142 snapshot -i";
+
+  it("ignores a stale enable when /browser off and on race", async () => {
+    const staleStart = createDeferred<boolean>();
+    let startCalls = 0;
+    const { host } = setup((relay) => {
+      relay.start = () => {
+        startCalls += 1;
+        return startCalls === 1 ? staleStart.promise : Promise.resolve(true);
+      };
+    });
+    await host.emitSessionStart();
+
+    // First enable hangs inside RelayClient.start(); it is superseded by off + on.
+    const pendingStaleCommand = host.runBrowserCommand("attach 142");
+    await host.runBrowserCommand("off");
+    await host.runBrowserCommand("on");
+    const footerSetsAfterCurrentEnable = host.emittedFooterSets.length;
+
+    staleStart.resolve(true);
+    await pendingStaleCommand;
+
+    expect(startCalls).toBe(2);
+    expect(host.emittedFooterSets.length).toBe(footerSetsAfterCurrentEnable);
+
+    await host.runBrowserCommand("status");
+    expect(host.notifications.at(-1)?.message).toContain("已开启");
+  });
+
+  it("drops a stale tool_call attach after /browser off", async () => {
+    const attachGate = createDeferred<RelayAttachResponse>();
+    const { host, closed } = setup((relay) => {
+      relay.attachTab = () => attachGate.promise;
+    });
+    await host.emitSessionStart();
+    await host.runBrowserCommand("on");
+
+    const pendingToolCall = host.emitToolCall("bash", tabCommand);
+    await host.runBrowserCommand("off");
+    attachGate.resolve({ ok: true, cdpToken: "cap_fake", cdpTokenExpiresAt: 0, cdpUrl: "" });
+    await pendingToolCall;
+
+    // The stale attach must not have registered tab 142 as used, so no session is closed for it.
+    await host.runBrowserCommand("on");
+    await host.runBrowserCommand("off");
+    expect(closed.filter((name) => name.endsWith("-142"))).toEqual([]);
+  });
+
+  it("closes only its own agent-browser session for a shared tab", async () => {
+    const first = setup();
+    const second = setup();
+    await first.host.emitSessionStart();
+    await second.host.emitSessionStart();
+    await first.host.runBrowserCommand("on");
+    await second.host.runBrowserCommand("on");
+    await first.host.emitToolCall("bash", tabCommand);
+    await second.host.emitToolCall("bash", tabCommand);
+
+    await first.host.runBrowserCommand("off");
+    expect(first.closed).toHaveLength(1);
+    expect(first.closed[0]).toMatch(/^pi-tab-[0-9a-f]+-142$/);
+    expect(second.closed).toEqual([]);
+
+    await second.host.runBrowserCommand("off");
+    expect(second.closed).toHaveLength(1);
+    expect(second.closed[0]).toMatch(/^pi-tab-[0-9a-f]+-142$/);
+    expect(second.closed[0]).not.toBe(first.closed[0]);
   });
 });

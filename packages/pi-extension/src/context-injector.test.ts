@@ -122,6 +122,7 @@ describe("resolvePromptBrowserContext (integration with Relay)", () => {
       {
         agentBrowserInstalled: true,
         onTabReferenced: (id) => referencedIds.push(id),
+        sessionKey: "sess01",
       },
     );
 
@@ -132,8 +133,12 @@ describe("resolvePromptBrowserContext (integration with Relay)", () => {
     expect(res.resolved[0]?.attached).toBe(true);
     // Must use short-lived per-tab `cap_` capability token and NEVER leak the master relay token!
     expect(res.resolved[0]?.commandPrefix).toMatch(
-      new RegExp(`^agent-browser --cdp ws://127\\.0\\.0\\.1:${relay!.port}/cdp/cap_[A-Za-z0-9_-]+/tab/142 --session pi-tab-142$`),
+      new RegExp(
+        `^agent-browser --cdp ws://127\\.0\\.0\\.1:${relay!.port}/cdp/cap_[A-Za-z0-9_-]+/tab/142 --session pi-tab-[0-9a-z]+-142$`,
+      ),
     );
+    // The Pi-session key must reach the command prefix so concurrent Pi sessions use distinct sessions.
+    expect(res.resolved[0]?.commandPrefix).toContain("--session pi-tab-sess01-142");
     expect(res.contextText).not.toContain(token);
     expect(res.resolved[1]?.attached).toBe(false);
     expect(res.warnings).toHaveLength(1);

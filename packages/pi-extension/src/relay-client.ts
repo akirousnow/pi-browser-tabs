@@ -73,6 +73,7 @@ export class RelayClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  private epoch = 0;
   private listeners: RelayClientListeners;
 
   constructor(options?: { configPath?: string; listeners?: RelayClientListeners }) {
@@ -234,28 +235,35 @@ export class RelayClient {
     return false;
   }
 
+  /** A start/restart flow owns the client only while its own epoch is still the newest one. */
+  private isCurrent(epoch: number): boolean {
+    return !this.closed && this.epoch === epoch;
+  }
+
   async start(): Promise<boolean> {
+    const my = ++this.epoch;
     this.closed = false;
     const reachable = await this.ensureRelayRunning({ autoUpgrade: true });
-    if (this.closed) return false;
+    if (!this.isCurrent(my)) return false;
     if (reachable) {
       await this.refreshTabs().catch(() => {});
-      if (this.closed) return false;
+      if (!this.isCurrent(my)) return false;
     }
     this.connectEventStream();
     return reachable;
   }
 
   async restartRelay(): Promise<boolean> {
+    const my = ++this.epoch;
     this.closed = false;
     this.closeEventStreamOnly();
     await this.shutdownRunningRelay();
-    if (this.closed) return false;
+    if (!this.isCurrent(my)) return false;
     const ok = await this.ensureRelayRunning({ autoUpgrade: false });
-    if (this.closed) return false;
+    if (!this.isCurrent(my)) return false;
     if (ok) {
       await this.refreshTabs().catch(() => {});
-      if (this.closed) return false;
+      if (!this.isCurrent(my)) return false;
       this.connectEventStream();
     }
     return ok;
@@ -263,17 +271,18 @@ export class RelayClient {
 
   async rotateTokenAndRestart(): Promise<{ config: RelayConfigFile; restarted: boolean }> {
     const oldToken = this.getConfig().token;
+    const my = ++this.epoch;
     this.closed = false;
     this.closeEventStreamOnly();
     await this.shutdownRunningRelay(oldToken);
     this.config = rotateRelayToken(this.configPath);
-    if (this.closed) {
+    if (!this.isCurrent(my)) {
       return { config: this.config, restarted: false };
     }
     const restarted = await this.ensureRelayRunning({ autoUpgrade: false });
-    if (restarted && !this.closed) {
+    if (restarted && this.isCurrent(my)) {
       await this.refreshTabs().catch(() => {});
-      if (!this.closed) {
+      if (this.isCurrent(my)) {
         this.connectEventStream();
       }
     }
@@ -451,6 +460,7 @@ export class RelayClient {
 
   dispose(): void {
     this.closed = true;
+    this.epoch += 1;
     this.closeEventStreamOnly();
     this.tabs = [];
     this.status = null;
