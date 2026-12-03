@@ -20,6 +20,12 @@ export type CdpClientScope =
   | { kind: "tab"; primaryTabId: number; allowedTabIds: Set<number>; grantToken?: string }
   | { kind: "all"; grantToken?: string };
 
+/**
+ * Why a live CDP socket is closed with 4403. A superset of the revocation events: a grant that
+ * is merely no longer current closes the socket without emitting a revocation for the tab.
+ */
+type AuthorizationCloseReason = AuthorizationRevocationReason | "UNAUTHORIZED";
+
 interface CdpRequestMessage {
   id: number;
   method: string;
@@ -263,17 +269,21 @@ export class CdpRouter {
       if (err instanceof RelayRpcError && err.code === "UNAUTHORIZED") {
         // A revoked grant must not leave a usable socket behind: 4403 forces the client to
         // re-attach (and therefore re-authorize) before issuing any further command.
-        client.ws.close(4403, "Capability grant revoked");
+        this.closeUnauthorized(client, "UNAUTHORIZED");
       }
     }
   }
 
-  /** Resolve the tab a message targets: session routes win, root commands use the primary tab. */
+  /** Resolve the tab a message targets: session routes win, then the message's own target. */
   private resolveCommandTabId(client: CdpClientState, msg: CdpRequestMessage): number | undefined {
     if (msg.sessionId) {
       return client.sessionRoutes.get(msg.sessionId)?.tabId;
     }
-    return client.scope.kind === "tab" ? client.scope.primaryTabId : undefined;
+    if (client.scope.kind === "tab") return client.scope.primaryTabId;
+    // The global scope is authorized for any tab, not for a forbidden one, so resolving the
+    // message's own target keeps the same per-tab gate in force on both scopes.
+    const targetId = msg.params?.targetId;
+    return typeof targetId === "string" ? (parseTargetId(targetId) ?? undefined) : undefined;
   }
 
   /**
@@ -281,7 +291,12 @@ export class CdpRouter {
    * restricted page or an out-of-scope tab can never reach the Chrome extension.
    */
   private assertClientTabAccess(client: CdpClientState, tabId: number): void {
-    if (client.scope.kind !== "tab") return;
+    if (client.scope.kind === "all") {
+      // The global scope carries no per-tab grant, but the Relay stays the authority on which
+      // tabs may be driven instead of leaving only the extension's own re-check.
+      this.extHub.assertTabOperable(tabId);
+      return;
+    }
     if (!client.scope.allowedTabIds.has(tabId)) {
       throw new RelayRpcError(
         "TAB_NOT_ALLOWED",
@@ -727,15 +742,30 @@ export class CdpRouter {
   }
 
   /**
-   * The tab lost its authorization (detached, closed, grant expired, extension gone).
-   * Sessions riding on it are dropped and the primary tab's socket is closed with 4403,
-   * because the whole connection was authorized for that tab. A revoked popup only shrinks
-   * the scope so the primary tab's session keeps working.
+   * Single exit path for a socket that lost its authorization: 4403 plus the documented
+   * `Authorization revoked: <reason>` wording. The client leaves the routing set first, so
+   * nothing can be forwarded to it between the decision and the socket actually closing.
+   */
+  private closeUnauthorized(client: CdpClientState, reason: AuthorizationCloseReason): void {
+    this.cleanupClient(client);
+    if (client.ws.readyState === 1) {
+      client.ws.close(4403, `Authorization revoked: ${reason}`);
+    }
+  }
+
+  /**
+   * The tab lost its authorization (detached, closed, restricted, grant expired, extension
+   * gone). Sessions riding on it are dropped, the tab leaves every tab-scoped scope, and the
+   * primary tab's socket is closed with 4403 because the whole connection was authorized for
+   * that tab. A revoked popup only shrinks the scope so the primary tab's session keeps working.
+   *
+   * Discovery routes a restricted tab through this same path, so a tab observed as forbidden
+   * can never stay inside a scope even if the revocation event itself were missed.
    */
   private handleAuthorizationRevoked(tabId: number, reason: AuthorizationRevocationReason): void {
-    for (const client of this.clients) {
-      const inScope = client.scope.kind === "all" || client.scope.allowedTabIds.has(tabId);
-      if (!inScope) continue;
+    for (const client of [...this.clients]) {
+      client.announcedTargets.delete(tabId);
+      if (!this.isTabInScope(client, tabId)) continue;
 
       const rootSessionId = this.dropTabSessions(client, tabId);
       if (rootSessionId) {
@@ -747,13 +777,7 @@ export class CdpRouter {
 
       if (client.scope.kind !== "tab") continue;
       if (client.scope.primaryTabId === tabId) {
-        // Leave the routing set before the close frame is queued: the socket only reports
-        // CLOSING once `close()` returns, and a revoked client must not receive anything in
-        // between. Cleanup is idempotent, so the socket's own close event is a no-op later.
-        this.cleanupClient(client);
-        if (client.ws.readyState === 1) {
-          client.ws.close(4403, `Authorization revoked: ${reason}`);
-        }
+        this.closeUnauthorized(client, reason);
       } else {
         client.scope.allowedTabIds.delete(tabId);
       }
@@ -789,14 +813,17 @@ export class CdpRouter {
    * changes as Target.targetInfoChanged.
    */
   private handleTabDiscovered(tab: TabInfo): void {
+    // A restricted page can never be driven, so it must not stay in any scope. Routing this
+    // through the revocation path keeps one implementation instead of a parallel copy.
+    if (tab.restricted) {
+      this.handleAuthorizationRevoked(tab.tabId, "TAB_RESTRICTED");
+      return;
+    }
+
     const info = toCdpTargetInfo(tab);
     const signature = JSON.stringify(info);
 
     for (const client of this.clients) {
-      if (tab.restricted) {
-        this.dropRevokedTarget(client, tab.tabId);
-        continue;
-      }
       this.enrollPopupTarget(client, tab);
       if (!this.isTabInScope(client, tab.tabId)) continue;
 
@@ -827,31 +854,6 @@ export class CdpRouter {
         method: "Target.targetInfoChanged",
         params: { targetInfo: info },
       });
-    }
-  }
-
-  /**
-   * Defensive counterpart of `handleAuthorizationRevoked`: even if a revocation event were
-   * missed, a tab observed as restricted must never stay inside a tab-scoped client's scope.
-   */
-  private dropRevokedTarget(client: CdpClientState, tabId: number): void {
-    client.announcedTargets.delete(tabId);
-    if (client.scope.kind !== "tab") return;
-    const isPrimary = client.scope.primaryTabId === tabId;
-    if (!isPrimary && !client.scope.allowedTabIds.delete(tabId)) return;
-
-    const rootSessionId = this.dropTabSessions(client, tabId);
-    if (rootSessionId) {
-      this.sendJson(client.ws, {
-        method: "Target.detachedFromTarget",
-        params: { sessionId: rootSessionId, targetId: toTargetId(tabId) },
-      });
-    }
-    // The whole socket was authorized for the primary tab, so it cannot survive it. This
-    // duplicates `handleAuthorizationRevoked` on purpose: discovery is the last chance to
-    // notice a lost authorization.
-    if (isPrimary && client.ws.readyState === 1) {
-      client.ws.close(4403, "Authorization revoked: TAB_RESTRICTED");
     }
   }
 

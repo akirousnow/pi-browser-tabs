@@ -44,8 +44,20 @@ export interface DebuggerEventPayload {
  * Why a tab stopped being operable. Emitted through `authorizationRevoked` so `CdpRouter`
  * can drop live CDP sessions instead of letting them outlive their authorization.
  *
+ * Only the reasons a real revocation can carry belong here: the two failures the shared
+ * policy can produce, the lifecycle events that unmount a tab, and grant expiry. A code such
+ * as `CDP_ERROR` or `TIMEOUT` never revokes anything, so listing it would be a lie.
  */
-export type AuthorizationRevocationReason = ErrorCode | "CAP_EXPIRED";
+export type AuthorizationRevocationReason =
+  | Extract<
+      ErrorCode,
+      | "EXTENSION_DISCONNECTED"
+      | "TAB_NOT_FOUND"
+      | "DEBUGGER_DETACHED"
+      | "TAB_RESTRICTED"
+      | "TAB_NOT_ALLOWED"
+    >
+  | "CAP_EXPIRED";
 
 export interface AuthorizationRevokedPayload {
   tabId: number;

@@ -123,8 +123,10 @@ describe("evaluateTabAuthorization", () => {
   });
 
   it("names the tab and the mode when the manual allowlist rejects it", () => {
-    expect(evaluateTabAuthorization(tab({ tabId: 77 }), manualAllowlist)).toMatchObject({
-      message: expect.stringContaining("77"),
-    });
+    const result = evaluateTabAuthorization(tab({ tabId: 77 }), manualAllowlist);
+    expect(result).toMatchObject({ ok: false, code: "TAB_NOT_ALLOWED" });
+    if (result.ok) throw new Error("expected the manual allowlist to reject the tab");
+    expect(result.message).toContain("77");
+    expect(result.message).toContain("manual-allowlist");
   });
 });
