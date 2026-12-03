@@ -448,11 +448,8 @@ async function handleRpcRequest(req: RelayToExtRpcRequest): Promise<void> {
         if (!info) {
           throw new Error("Failed to create Chrome tab");
         }
-        if (settings.authMode === "manual-allowlist") {
-          allowedTabIds.add(info.tabId);
-          info.allowed = true;
-          await persistSession();
-        }
+        // manual-allowlist authorizes user actions only: a relay-created tab must be
+        // explicitly allowed in the popup or the context menu, never by the relay itself.
         result = info;
         break;
       }

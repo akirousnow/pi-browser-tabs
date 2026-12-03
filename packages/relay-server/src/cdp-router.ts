@@ -151,12 +151,14 @@ export class CdpRouter {
   }
 
   private getScopedTabs(client: CdpClientState): TabInfo[] {
-    const allTabs = this.extHub.getTabs();
+    // A restricted page can never be driven, so it must not surface through discovery
+    // either: its title and URL would otherwise leak to a client that cannot use it.
+    const visibleTabs = this.extHub.getTabs().filter((t) => !t.restricted);
     if (client.scope.kind === "all") {
-      return allTabs.filter((t) => !t.restricted);
+      return visibleTabs;
     }
     const { primaryTabId, allowedTabIds } = client.scope;
-    const filtered = allTabs.filter((t) => allowedTabIds.has(t.tabId));
+    const filtered = visibleTabs.filter((t) => allowedTabIds.has(t.tabId));
     // Ensure primaryTabId always comes first so CDP clients pick it as default page.
     filtered.sort((a, b) => {
       if (a.tabId === primaryTabId) return -1;
@@ -504,11 +506,16 @@ export class CdpRouter {
       }
 
       case "Target.createTarget": {
+        // A tab-scoped grant must never widen itself: a brand new tab is not an authorized
+        // tab, so opening one requires the global scope.
+        if (client.scope.kind === "tab") {
+          throw new RelayRpcError(
+            "TAB_NOT_ALLOWED",
+            "Creating Chrome tabs requires the global CDP scope (/cdp/<token>/all); a tab-scoped grant cannot widen itself",
+          );
+        }
         const url = typeof params.url === "string" ? params.url : "about:blank";
         const tab = await this.extHub.createTab(url, false);
-        if (client.scope.kind === "tab") {
-          client.scope.allowedTabIds.add(tab.tabId);
-        }
         const targetInfo = toCdpTargetInfo(tab);
         if (client.discoverTargets) {
           this.sendJson(client.ws, {
@@ -743,16 +750,9 @@ export class CdpRouter {
     const info = toCdpTargetInfo(tab);
     for (const client of this.clients) {
       // Automatically enroll popup / target="_blank" tabs opened by an in-scope tab!
-      if (
-        client.scope.kind === "tab" &&
-        !client.scope.allowedTabIds.has(tab.tabId) &&
-        typeof tab.openerTabId === "number" &&
-        client.scope.allowedTabIds.has(tab.openerTabId)
-      ) {
-        client.scope.allowedTabIds.add(tab.tabId);
-      } else if (!this.isTabInScope(client, tab.tabId)) {
-        continue;
-      }
+      const enrolled = this.enrollPopupTarget(client, tab);
+      if (!enrolled && !this.isTabInScope(client, tab.tabId)) continue;
+      if (tab.restricted) continue;
 
       if (client.discoverTargets) {
         this.sendJson(client.ws, {
@@ -760,7 +760,7 @@ export class CdpRouter {
           params: { targetInfo: info },
         });
       }
-      if (client.autoAttach && !tab.restricted && !client.rootSessionsByTab.has(tab.tabId)) {
+      if (client.autoAttach && !client.rootSessionsByTab.has(tab.tabId)) {
         void this.attachTabForClient(client, tab.tabId, true).catch(() => {
           // Newly spawned tabs may not be ready yet; ignore transient attach failure
         });
@@ -771,13 +771,7 @@ export class CdpRouter {
   private handleTabUpdated(tab: TabInfo): void {
     const info = toCdpTargetInfo(tab);
     for (const client of this.clients) {
-      if (
-        client.scope.kind === "tab" &&
-        !client.scope.allowedTabIds.has(tab.tabId) &&
-        typeof tab.openerTabId === "number" &&
-        client.scope.allowedTabIds.has(tab.openerTabId)
-      ) {
-        client.scope.allowedTabIds.add(tab.tabId);
+      if (this.enrollPopupTarget(client, tab)) {
         if (client.discoverTargets) {
           this.sendJson(client.ws, {
             method: "Target.targetCreated",
@@ -787,11 +781,27 @@ export class CdpRouter {
         continue;
       }
       if (!client.discoverTargets || !this.isTabInScope(client, tab.tabId)) continue;
+      if (tab.restricted) continue;
       this.sendJson(client.ws, {
         method: "Target.targetInfoChanged",
         params: { targetInfo: info },
       });
     }
+  }
+
+  /**
+   * The only place a tab-scoped client gains a new tab: a popup opened by a tab that is
+   * already in scope. Restricted pages, tabs without a known opener and tabs that are
+   * already enrolled all fall through, so lifecycle events cannot widen the scope.
+   */
+  private enrollPopupTarget(client: CdpClientState, tab: TabInfo): boolean {
+    if (client.scope.kind !== "tab") return false;
+    if (client.scope.allowedTabIds.has(tab.tabId)) return false;
+    if (tab.restricted) return false;
+    if (typeof tab.openerTabId !== "number") return false;
+    if (!client.scope.allowedTabIds.has(tab.openerTabId)) return false;
+    client.scope.allowedTabIds.add(tab.tabId);
+    return true;
   }
 
   private handleTabRemoved(tabId: number): void {
