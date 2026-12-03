@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import {
+  DEFAULT_IDLE_DETACH_MINUTES,
   buildScopedCdpUrl,
   type ExtToRelayMessage,
   type RelayToExtMessage,
+  type RelayStatus,
   type TabInfo,
 } from "@pi-browser-tabs/protocol";
 import { createRelayServer, type RelayServerInstance } from "./server.js";
@@ -448,5 +450,66 @@ describe("Relay Server + Scoped CDP Router", () => {
     expect(auth.status).toBe(200);
     await new Promise((r) => setTimeout(r, 20));
     expect(shutdownCalled).toBe(true);
+  });
+
+  it("refuses to bind a non-loopback host", async () => {
+    await expect(
+      createRelayServer({
+        host: "0.0.0.0",
+        port: 0,
+        token: "loopback-only-token-1234567890",
+        heartbeatIntervalMs: 60_000,
+      }),
+    ).rejects.toThrow(/loopback/);
+  });
+
+  it("normalizes the authorization policy reported by hello and settings.updated", async () => {
+    const token = "policy_normalization_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+
+    const extWs = new WebSocket(`ws://127.0.0.1:${relay.port}/ext?token=${token}`);
+    openSockets.push(extWs);
+    await waitForOpen(extWs);
+    const sendExt = (msg: ExtToRelayMessage) => extWs.send(JSON.stringify(msg));
+    const fetchStatus = async (): Promise<RelayStatus> => {
+      const res = await fetch(`http://127.0.0.1:${relay!.port}/api/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      return (await res.json()) as RelayStatus;
+    };
+
+    sendExt({
+      type: "hello",
+      extensionId: "policy-ext",
+      version: "0.1.0",
+      authMode: "yolo" as never,
+      blockedDomains: ["   ", " bank.example "] as never,
+      idleDetachMinutes: -1,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await fetchStatus()).toMatchObject({
+      authMode: "on-demand",
+      blockedDomains: ["bank.example"],
+      idleDetachMinutes: DEFAULT_IDLE_DETACH_MINUTES,
+    });
+
+    sendExt({
+      type: "settings.updated",
+      authMode: "manual-allowlist",
+      blockedDomains: ["example.org"],
+      idleDetachMinutes: 3,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await fetchStatus()).toMatchObject({
+      authMode: "manual-allowlist",
+      blockedDomains: ["example.org"],
+      idleDetachMinutes: 3,
+    });
   });
 });
