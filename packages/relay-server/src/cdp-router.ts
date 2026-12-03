@@ -746,7 +746,11 @@ export class CdpRouter {
 
       if (client.scope.kind !== "tab") continue;
       if (client.scope.primaryTabId === tabId) {
-        client.ws.close(4403, `Authorization revoked: ${reason}`);
+        // Revocation can be reported twice (e.g. lost authorization, then the detach it
+        // triggers); never send a second close frame on a socket that is already closing.
+        if (client.ws.readyState === 1) {
+          client.ws.close(4403, `Authorization revoked: ${reason}`);
+        }
       } else {
         client.scope.allowedTabIds.delete(tabId);
       }
@@ -786,9 +790,12 @@ export class CdpRouter {
     const signature = JSON.stringify(info);
 
     for (const client of this.clients) {
+      if (tab.restricted) {
+        this.dropRevokedTarget(client, tab.tabId);
+        continue;
+      }
       this.enrollPopupTarget(client, tab);
       if (!this.isTabInScope(client, tab.tabId)) continue;
-      if (tab.restricted) continue;
 
       const announced = client.announcedTargets.get(tab.tabId);
       if (announced === undefined) {
@@ -817,6 +824,31 @@ export class CdpRouter {
         method: "Target.targetInfoChanged",
         params: { targetInfo: info },
       });
+    }
+  }
+
+  /**
+   * Defensive counterpart of `handleAuthorizationRevoked`: even if a revocation event were
+   * missed, a tab observed as restricted must never stay inside a tab-scoped client's scope.
+   */
+  private dropRevokedTarget(client: CdpClientState, tabId: number): void {
+    client.announcedTargets.delete(tabId);
+    if (client.scope.kind !== "tab") return;
+    const isPrimary = client.scope.primaryTabId === tabId;
+    if (!isPrimary && !client.scope.allowedTabIds.delete(tabId)) return;
+
+    const rootSessionId = this.dropTabSessions(client, tabId);
+    if (rootSessionId) {
+      this.sendJson(client.ws, {
+        method: "Target.detachedFromTarget",
+        params: { sessionId: rootSessionId, targetId: toTargetId(tabId) },
+      });
+    }
+    // The whole socket was authorized for the primary tab, so it cannot survive it. This
+    // duplicates `handleAuthorizationRevoked` on purpose: discovery is the last chance to
+    // notice a lost authorization.
+    if (isPrimary && client.ws.readyState === 1) {
+      client.ws.close(4403, "Authorization revoked: TAB_RESTRICTED");
     }
   }
 

@@ -5,6 +5,7 @@ import {
   CAP_TOKEN_PREFIX,
   DEFAULT_CAP_TOKEN_TTL_MS,
   PROTOCOL_VERSION,
+  evaluateTabAuthorization,
   normalizeAuthorizationPolicy,
   type AuthorizationPolicy,
   type CdpTargetInfo,
@@ -201,9 +202,60 @@ export class ExtHub extends EventEmitter {
     this.port = port;
   }
 
+  /**
+   * Install a new policy and enforce it against what is already mounted: a policy change is
+   * a transition, so a tab that used to pass and no longer does loses its grant right away
+   * instead of keeping a live CDP session that the new policy forbids.
+   */
   private applyPolicy(raw: Partial<AuthorizationPolicy>): void {
+    const previous = this.policy;
     this.policy = normalizeAuthorizationPolicy(raw);
     this.emit("statusChanged", this.getStatus());
+    this.recheckPolicyTightening(previous);
+  }
+
+  /** Reason a tab went from operable to inoperable, or undefined when nothing changed. */
+  private authorizationLoss(
+    before: { tab: TabInfo; policy: AuthorizationPolicy },
+    after: { tab: TabInfo; policy: AuthorizationPolicy },
+  ): AuthorizationRevocationReason | undefined {
+    // Only the transition matters: an already unauthorized tab has no grant left to revoke.
+    if (!evaluateTabAuthorization(before.tab, before.policy).ok) return undefined;
+    const next = evaluateTabAuthorization(after.tab, after.policy);
+    return next.ok ? undefined : next.code;
+  }
+
+  /**
+   * Drop the mount and the grant of a tab that is no longer authorized, then ask Chrome to
+   * detach so no debugger session survives the revocation. Emitting `authorizationRevoked`
+   * is what closes live CDP sockets; the detach is best-effort on top of that.
+   */
+  private revokeLostAuthorization(
+    tabId: number,
+    reason: AuthorizationRevocationReason,
+    wasMounted: boolean,
+  ): void {
+    this.lastActivityAt.delete(tabId);
+    this.revokeTabAuthorization(tabId, reason);
+    this.emit("tabsChanged", this.getTabs());
+    this.emit("statusChanged", this.getStatus());
+    if (!wasMounted || !this.isExtensionConnected()) return;
+    void this.detachTab(tabId).catch(() => {
+      // Chrome may already have dropped the session; the grant is revoked either way.
+    });
+  }
+
+  private recheckPolicyTightening(previousPolicy: AuthorizationPolicy): void {
+    for (const tab of [...this.tabs.values()]) {
+      if (!tab.attached) continue;
+      const loss = this.authorizationLoss(
+        { tab, policy: previousPolicy },
+        { tab, policy: this.policy },
+      );
+      if (!loss) continue;
+      tab.attached = false;
+      this.revokeLostAuthorization(tab.tabId, loss, true);
+    }
   }
 
   isExtensionConnected(): boolean {
@@ -378,15 +430,41 @@ export class ExtHub extends EventEmitter {
         break;
       }
       case "tabs.sync": {
+        // A settings change arrives as a full sync with freshly computed restriction flags,
+        // so this is where a tightened blocklist actually reaches the relay. Compare with
+        // the previous snapshot before replacing it, then revoke what lost its grant.
+        const losses: Array<{
+          tabId: number;
+          reason: AuthorizationRevocationReason;
+          wasMounted: boolean;
+        }> = [];
+        for (const tab of msg.tabs) {
+          const prev = this.tabs.get(tab.tabId);
+          if (!prev) continue;
+          const reason = this.authorizationLoss(
+            { tab: prev, policy: this.policy },
+            { tab, policy: this.policy },
+          );
+          if (reason) {
+            losses.push({ tabId: tab.tabId, reason, wasMounted: prev.attached });
+          }
+        }
+
         this.tabs.clear();
         for (const tab of msg.tabs) {
-          this.tabs.set(tab.tabId, tab);
-          if (tab.attached && !this.lastActivityAt.has(tab.tabId)) {
-            this.lastActivityAt.set(tab.tabId, Date.now());
+          const current = evaluateTabAuthorization(tab, this.policy).ok
+            ? tab
+            : { ...tab, attached: false };
+          this.tabs.set(current.tabId, current);
+          if (current.attached && !this.lastActivityAt.has(current.tabId)) {
+            this.lastActivityAt.set(current.tabId, Date.now());
           }
         }
         this.emit("tabsChanged", this.getTabs());
         this.emit("statusChanged", this.getStatus());
+        for (const loss of losses) {
+          this.revokeLostAuthorization(loss.tabId, loss.reason, loss.wasMounted);
+        }
         break;
       }
       case "tab.updated": {
@@ -396,11 +474,27 @@ export class ExtHub extends EventEmitter {
           openerTabId: msg.tab.openerTabId ?? prev?.openerTabId,
           lastActiveAt: msg.tab.active ? Date.now() : prev?.lastActiveAt,
         };
+        // A navigation can move the page onto the blocklist (or off the manual allowlist).
+        // Authorization is re-evaluated on every update, not only at mount time.
+        const loss = prev
+          ? this.authorizationLoss(
+              { tab: prev, policy: this.policy },
+              { tab: merged, policy: this.policy },
+            )
+          : undefined;
+        const wasMounted = prev?.attached ?? false;
+        if (!evaluateTabAuthorization(merged, this.policy).ok) {
+          merged.attached = false;
+        }
         this.tabs.set(merged.tabId, merged);
         if (!prev) {
           this.emit("tabCreated", merged);
         }
         this.emit("tabUpdated", merged);
+        if (loss) {
+          this.revokeLostAuthorization(merged.tabId, loss, wasMounted);
+          break;
+        }
         this.emit("tabsChanged", this.getTabs());
         if (prev?.attached !== merged.attached) {
           this.emit("statusChanged", this.getStatus());

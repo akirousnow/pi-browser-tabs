@@ -36,6 +36,15 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, message: string):
   }
 }
 
+/** Poll instead of sleeping a fixed amount when waiting for an async side effect. */
+async function waitUntil(predicate: () => boolean, message: string, ms = 2_000): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > ms) throw new Error(`Timed out waiting for ${message}`);
+    await sleep(5);
+  }
+}
+
 function makeTab(tabId: number, overrides: Partial<TabInfo> = {}): TabInfo {
   return {
     tabId,
@@ -852,7 +861,7 @@ describe("Relay Server + Scoped CDP Router", () => {
     expect(((await statusRes.json()) as RelayStatus).attachedTabIds).toEqual([]);
   });
 
-  it("rejects commands for a tab that navigated to a blocked domain", async () => {
+  it("drops a popup that navigated to a blocked domain and keeps the primary tab usable", async () => {
     const token = "restricted_navigation_token_1234567890";
     relay = await createRelayServer({
       host: "127.0.0.1",
@@ -876,21 +885,54 @@ describe("Relay Server + Scoped CDP Router", () => {
     const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
       .params.sessionId as string;
 
+    // A popup opened by the authorized tab joins the scope and is drivable.
     ext.send({
       type: "tab.updated",
-      tab: makeTab(101, {
-        active: true,
-        attached: true,
+      tab: makeTab(303, { openerTabId: 101, title: "OAuth Popup", url: "https://oauth.example/login" }),
+    });
+    await waitUntil(() => ext.attachCalls.includes(303), "the popup to auto-attach");
+    const popup = await cdp.send("Target.attachToTarget", { targetId: "tab-303" });
+    const popupSessionId = popup.sessionId as string;
+    const popupEval = await cdp.send(
+      "Runtime.evaluate",
+      { expression: "location.href" },
+      popupSessionId,
+    );
+    expect(popupEval.result.value).toBe("ok:303");
+    const commandsBeforeNavigation = ext.receivedCommands.length;
+
+    // The popup navigates into the blocklist: it leaves the scope instead of staying drivable.
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(303, {
+        openerTabId: 101,
+        title: "Secret Bank",
         url: "https://bank.example/login",
         restricted: true,
         restrictedReason: "Blocked domain (bank.example)",
       }),
     });
-    await sleep(30);
+    await sleep(50);
 
     await expect(
-      cdp.send("Runtime.evaluate", { expression: "1" }, rootSessionId),
-    ).rejects.toThrow(/TAB_RESTRICTED/);
+      cdp.send("Runtime.evaluate", { expression: "1" }, popupSessionId),
+    ).rejects.toThrow(/DEBUGGER_DETACHED|TAB_NOT_ALLOWED/);
+    expect(
+      cdp.events.some(
+        (e) => e.method === "Target.detachedFromTarget" && e.params?.targetId === "tab-303",
+      ),
+    ).toBe(true);
+    expect(ext.receivedCommands.slice(commandsBeforeNavigation).some((c) => c.tabId === 303)).toBe(
+      false,
+    );
+    // Only the popup lost its grant: the primary tab keeps working.
+    expect(cdp.closeInfo).toBeNull();
+    const primaryEval = await cdp.send(
+      "Runtime.evaluate",
+      { expression: "document.title" },
+      rootSessionId,
+    );
+    expect(primaryEval.result.value).toBe("ok:101");
   });
 
   it("does not implicitly re-attach a detached tab on root commands", async () => {
@@ -1077,4 +1119,204 @@ describe("Relay Server + Scoped CDP Router", () => {
     expect(popupEvents.filter((e) => e.method === "Target.targetCreated")).toHaveLength(1);
     expect(popupEvents.filter((e) => e.method === "Target.targetInfoChanged")).toHaveLength(0);
   });
+it("revokes an attached tab when it navigates to a blocked domain", async () => {
+    const token = "navigation_revocation_token_1234567";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+
+    const attach = await attachTab(relay.port, token, 101);
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const rootSessionId = cdp.events.find((e) => e.method === "Target.attachedToTarget")!
+      .params.sessionId as string;
+    const before = await cdp.send("Runtime.evaluate", { expression: "document.title" }, rootSessionId);
+    expect(before.result.value).toBe("ok:101");
+    const commandsBeforeNavigation = ext.receivedCommands.length;
+
+    // Chrome reports the navigation after the tab was already authorized and mounted.
+    ext.send({
+      type: "tab.updated",
+      tab: makeTab(101, {
+        active: true,
+        attached: true,
+        url: "https://bank.example/login",
+        restricted: true,
+        restrictedReason: "Blocked domain (bank.example)",
+      }),
+    });
+
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      1_000,
+      "scoped CDP socket stayed open after the tab navigated to a blocked domain",
+    );
+    expect(closeInfo.code).toBe(4403);
+    expect(closeInfo.reason).toContain("TAB_RESTRICTED");
+    expect(cdp.events.some((e) => e.method === "Target.detachedFromTarget")).toBe(true);
+
+    // The relay also asks Chrome to unmount, so the debugger session cannot outlive the grant.
+    await waitUntil(() => ext.detachCalls.includes(101), "the relay to detach the revoked tab");
+
+    const statusRes = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(((await statusRes.json()) as RelayStatus).attachedTabIds).toEqual([]);
+
+    await sleep(50);
+    expect(ext.receivedCommands.length).toBe(commandsBeforeNavigation);
+
+    // The capability token minted before the navigation is gone with the grant.
+    await expect(
+      waitForOpen(new WebSocket(buildScopedCdpUrl("127.0.0.1", relay.port, attach.cdpToken, 101))),
+    ).rejects.toThrow();
+  });
+
+  it("revokes attached tabs when the allowlist policy tightens", async () => {
+    const token = "policy_tightening_token_1234567";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(
+      relay.port,
+      token,
+      [makeTab(101, { active: true }), makeTab(202, { allowed: true, title: "Allowed App" })],
+      { authMode: "on-demand" },
+    );
+    openSockets.push(ext.ws);
+
+    // Both tabs mount happily while the policy is on-demand.
+    const unlisted = createCdpClient((await attachTab(relay.port, token, 101)).cdpUrl);
+    openSockets.push(unlisted.ws);
+    await unlisted.ready;
+    await unlisted.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const listed = createCdpClient((await attachTab(relay.port, token, 202)).cdpUrl);
+    openSockets.push(listed.ws);
+    await listed.ready;
+    await listed.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+    const listedSession = listed.events.find((e) => e.method === "Target.attachedToTarget")!
+      .params.sessionId as string;
+    const commandsBeforeTightening = ext.receivedCommands.length;
+
+    // The user switches to manual-allowlist: only tab 202 was ever allowed.
+    ext.send({
+      type: "settings.updated",
+      authMode: "manual-allowlist",
+      blockedDomains: [],
+      idleDetachMinutes: 10,
+    });
+
+    const closeInfo = await withTimeout(
+      unlisted.closed,
+      1_000,
+      "scoped CDP socket stayed open after the allowlist policy tightened",
+    );
+    expect(closeInfo.code).toBe(4403);
+    expect(closeInfo.reason).toContain("TAB_NOT_ALLOWED");
+    await waitUntil(() => ext.detachCalls.includes(101), "the relay to detach the unlisted tab");
+    expect(ext.detachCalls).not.toContain(202);
+
+    const statusRes = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const status = (await statusRes.json()) as RelayStatus;
+    expect(status.authMode).toBe("manual-allowlist");
+    expect(status.attachedTabIds).toEqual([202]);
+
+    await sleep(50);
+    expect(unlisted.closeInfo).not.toBeNull();
+    expect(ext.receivedCommands.slice(commandsBeforeTightening).some((c) => c.tabId === 101)).toBe(
+      false,
+    );
+
+    // The tab the user did allow keeps working across the policy change.
+    expect(listed.closeInfo).toBeNull();
+    const stillAllowed = await listed.send(
+      "Runtime.evaluate",
+      { expression: "document.title" },
+      listedSession,
+    );
+    expect(stillAllowed.result.value).toBe("ok:202");
+  });
+it("revokes attached tabs when the blocklist tightens", async () => {
+    const token = "blocklist_tightening_token_1234567";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })]);
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+
+    const cdp = createCdpClient(attach.cdpUrl);
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
+
+    // The user adds the mounted site to the blocklist. The extension re-syncs every tab with
+    // freshly computed restriction flags, which is how the tightening reaches the relay.
+    ext.send({
+      type: "settings.updated",
+      authMode: "on-demand",
+      blockedDomains: ["localhost"],
+      idleDetachMinutes: 10,
+    });
+    ext.send({
+      type: "tabs.sync",
+      tabs: [
+        makeTab(101, {
+          active: true,
+          attached: true,
+          restricted: true,
+          restrictedReason: "Blocked domain (localhost)",
+        }),
+      ],
+    });
+
+    const closeInfo = await withTimeout(
+      cdp.closed,
+      1_000,
+      "scoped CDP socket stayed open after the blocklist grew",
+    );
+    expect(closeInfo.code).toBe(4403);
+    expect(closeInfo.reason).toContain("TAB_RESTRICTED");
+    await waitUntil(() => ext.detachCalls.includes(101), "the relay to detach the blocked tab");
+
+    const statusRes = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(((await statusRes.json()) as RelayStatus).attachedTabIds).toEqual([]);
+  });
 });
+

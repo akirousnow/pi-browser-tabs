@@ -23,9 +23,11 @@
 
 ### 授权撤销与错误码
 
-授权状态以 Relay 的单一事实源（`ExtHub`）为准：**每条 CDP 命令在转发前都会重新校验**，而不是只在握手时校验一次。
+授权状态以 Relay 的单一事实源（`ExtHub`）为准：**每条 CDP 命令在转发前都会重新校验**，而不是只在握手时校验一次。授权判定本身是一个共享纯函数（`evaluateTabAuthorization`），Relay 与 Chrome 扩展复用同一份规则：黑名单优先于手动白名单，`on-demand` 忽略白名单。
 
 - **撤销时机**：`POST /api/tabs/<id>/detach`、`chrome.debugger` 被动断开（`debugger.detached`）、Tab 关闭（`tab.removed`）、扩展断连、能力 Token 过期（空闲回收器按 TTL 清理）。
+- **导航与策略变更即撤销**：授权在挂载后继续被追踪。已挂载的 Tab **导航进入黑名单域名**，或**策略收紧**（切换到 `manual-allowlist`、扩大黑名单）后，该 Tab 的调试授权立即撤销：能力 Token 失效、挂载状态清零、Relay 尽力让 Chrome 断开调试会话，并照常按下面的规则关闭受影响的连接。要恢复操作，必须由用户重新授权（必要时在 Popup 里显式允许）并重新挂载取得新的能力 Token。
+- **扩展侧兜底复查**：Chrome 扩展在转发每条 `debugger.sendCommand` 前会用同一个函数重新读取 `chrome.tabs.get` 并判定授权；不通过时先断开挂载再返回 `[TAB_RESTRICTED]` / `[TAB_NOT_ALLOWED]` / `[TAB_NOT_FOUND]`，因此即使 Relay 漏掉了某次撤销，命令也不会抵达页面。
 - **对已建立连接的影响**：立即清理该 Tab 的 CDP 会话并推送 `Target.detachedFromTarget`；主 Tab 的 WebSocket 以关闭码 **`4403`** 关闭（reason 形如 `Authorization revoked: <reason>`）。被撤销的是弹窗时只把该弹窗移出作用域，主 Tab 的连接继续可用。
 - **关闭码 / 错误码**：
 
@@ -34,7 +36,8 @@
 | 能力 Token 过期或与当前授权不匹配 | `4403` + `[UNAUTHORIZED]` | 先回 `[UNAUTHORIZED]`，随后关闭连接；重新挂载才能取得新 Token |
 | 解挂 / 被动断开 / Tab 关闭 / 扩展断连 / 授权过期回收 | `4403`（reason 为 `DEBUGGER_DETACHED`、`TAB_NOT_FOUND`、`EXTENSION_DISCONNECTED`、`CAP_EXPIRED`） | 连接随授权一起失效，不再转发任何命令或事件 |
 | 命令发往未挂载的 Tab | `[DEBUGGER_DETACHED]` | 不隐式重新挂载，需重新 `attach` 取得新授权 |
-| 页面命中黑名单 / 手动白名单未授权 | `[TAB_RESTRICTED]` / `[TAB_NOT_ALLOWED]` | 命令在转发前被拒绝 |
+| 页面命中黑名单 / 手动白名单未授权 | `[TAB_RESTRICTED]` / `[TAB_NOT_ALLOWED]` | 命令在转发前被拒绝（Relay 与扩展各查一次） |
+| 已挂载后导航进黑名单 / 策略收紧 | `4403`（reason 为 `TAB_RESTRICTED` 或 `TAB_NOT_ALLOWED`） | 立即撤销授权并尽力解挂；重新挂载才能继续操作 |
 | 单 Tab 作用域内调用 `Target.createTarget` | `[TAB_NOT_ALLOWED]` | 新建 Tab 需要全局作用域 `/cdp/<token>/all`，单 Tab 授权不能自我扩权 |
 
 - **重新授权路径**：`POST /api/tabs/<id>/attach` 会重新挂载并签发新的 `cap_` 能力 Token，客户端应改用新 URL 重连，而不是复用旧连接或旧 Token。
