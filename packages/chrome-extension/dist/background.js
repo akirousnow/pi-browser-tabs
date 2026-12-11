@@ -496,6 +496,8 @@ async function handleRpcRequest(req) {
             attachedTabIds.delete(tabId);
             await persistSession();
             updateBadge();
+            sendMsg({ type: "debugger.detached", tabId, reason: "sendCommand-failed" });
+            await syncSingleTabToRelay(tabId);
           }
           throw Object.assign(new Error(classified.message), { errorCode: classified.code });
         }

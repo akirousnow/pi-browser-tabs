@@ -305,6 +305,25 @@ describe("chrome-extension background command forwarding authorization", () => {
     expect(chrome.debugger.detach).not.toHaveBeenCalled();
   });
 
+  it("tells the relay the mount is gone when Chrome dropped the debugger session", async () => {
+    const { chrome, sessionWrites, rpc } = await bootExtension("on-demand");
+    reportTab(chrome, "https://github.com/pi-browser-tabs");
+    rpc(1, "debugger.attach", { tabId: 101 });
+    expect((await waitForResponse(1)).ok).toBe(true);
+    // Chrome can drop a session without firing onDetach (MV3 workers are suspended at will),
+    // so a failing sendCommand is the only evidence the mount no longer exists.
+    chrome.debugger.sendCommand.mockRejectedValue(
+      new Error("Debugger is not attached to this tab."),
+    );
+    rpc(2, "debugger.sendCommand", { tabId: 101, method: "Runtime.evaluate", params: {} });
+    const response = await waitForResponse(2);
+    expect(response.ok).toBe(false);
+    expect(response.errorCode).toBe("DEBUGGER_DETACHED");
+    expect(sent.some((msg) => msg.type === "debugger.detached" && msg.tabId === 101)).toBe(true);
+    expect(sent.some((msg) => msg.type === "tab.updated" && msg.tab?.tabId === 101)).toBe(true);
+    const lastSession = sessionWrites.at(-1)?.[SESSION_KEY] ?? {};
+    expect(lastSession.attachedTabIds ?? []).not.toContain(101);
+  });
   it("reports TAB_NOT_FOUND instead of forwarding when the tab is already gone", async () => {
     const { chrome, rpc } = await bootExtension("on-demand");
     chrome.tabs.get.mockRejectedValue(new Error("No tab with id: 404."));

@@ -452,6 +452,11 @@ async function handleRpcRequest(req: RelayToExtRpcRequest): Promise<void> {
             attachedTabIds.delete(tabId);
             await persistSession();
             updateBadge();
+            // Chrome can drop a session without firing onDetach (the MV3 worker is suspended
+            // at will), so this failure is the only chance to tell the Relay its mount is
+            // gone. detachTab() does the same two things for the deliberate path.
+            sendMsg({ type: "debugger.detached", tabId, reason: "sendCommand-failed" });
+            await syncSingleTabToRelay(tabId);
           }
           throw Object.assign(new Error(classified.message), { errorCode: classified.code });
         }

@@ -722,12 +722,22 @@ export class ExtHub extends EventEmitter {
     sessionId?: string,
   ): Promise<unknown> {
     this.touchTabActivity(tabId);
-    return this.callExt("debugger.sendCommand", {
-      tabId,
-      sessionId,
-      method,
-      params,
-    });
+    try {
+      return await this.callExt("debugger.sendCommand", {
+        tabId,
+        sessionId,
+        method,
+        params,
+      });
+    } catch (err) {
+      // Chrome drops debugger sessions without always firing onDetach, so the extension's
+      // failure report is the only reliable signal that our cached mount is gone. Without
+      // this the tab stays "attached" forever and every later attach is a no-op.
+      if (err instanceof RelayRpcError && err.code === "DEBUGGER_DETACHED") {
+        this.markTabDetached(tabId, "DEBUGGER_DETACHED");
+      }
+      throw err;
+    }
   }
 
   async createTab(url?: string, active = false): Promise<TabInfo> {

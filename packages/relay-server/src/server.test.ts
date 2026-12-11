@@ -3,6 +3,7 @@ import WebSocket from "ws";
 import {
   DEFAULT_IDLE_DETACH_MINUTES,
   buildScopedCdpUrl,
+  type ErrorCode,
   type ExtToRelayMessage,
   type RelayToExtMessage,
   type RelayStatus,
@@ -88,7 +89,11 @@ async function createMockExtension(
   port: number,
   token: string,
   tabs: TabInfo[],
-  options: { authMode?: "on-demand" | "manual-allowlist"; blockedDomains?: string[] } = {},
+  options: {
+    authMode?: "on-demand" | "manual-allowlist";
+    blockedDomains?: string[];
+    commandError?: { errorCode: ErrorCode; errorMessage: string };
+  } = {},
 ): Promise<MockExtension> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ext?token=${token}`);
   const attachCalls: number[] = [];
@@ -140,6 +145,10 @@ async function createMockExtension(
           method: String(msg.params?.method),
           params: msg.params?.params,
         });
+        if (options.commandError) {
+          send({ type: "rpc.response", id: msg.id, ok: false, ...options.commandError });
+          return;
+        }
         send({
           type: "rpc.response",
           id: msg.id,
@@ -1065,6 +1074,45 @@ describe("Relay Server + Scoped CDP Router", () => {
     );
     expect(ext.attachCalls).toEqual([]);
     expect(ext.receivedCommands).toEqual([]);
+  });
+  it("heals a stale mount when the extension reports the debugger is gone", async () => {
+    const token = "stale_mount_self_heal_token_123456";
+    relay = await createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      allowTestOrigin: true,
+      heartbeatIntervalMs: 60_000,
+    });
+    const ext = await createMockExtension(relay.port, token, [makeTab(101, { active: true })], {
+      commandError: {
+        errorCode: "DEBUGGER_DETACHED",
+        errorMessage: "Debugger is not attached to this tab.",
+      },
+    });
+    openSockets.push(ext.ws);
+    const attach = await attachTab(relay.port, token, 101);
+    const cdp = createCdpClient(buildScopedCdpUrl("127.0.0.1", relay.port, attach.cdpToken, 101));
+    openSockets.push(cdp.ws);
+    await cdp.ready;
+    await expect(cdp.send("Runtime.evaluate", { expression: "1" })).rejects.toThrow();
+    // Chrome dropped the session without firing onDetach, so the failed command is the only
+    // signal: the relay must drop its cached mount and the grant that came with it, which
+    // ends the scoped socket with the reason the agent needs to see.
+    const closeInfo = await cdp.closed;
+    expect(closeInfo.code).toBe(4403);
+    expect(closeInfo.reason).toContain("DEBUGGER_DETACHED");
+    const statusRes = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(((await statusRes.json()) as RelayStatus).attachedTabIds).not.toContain(101);
+    const revoked = await fetch(`http://127.0.0.1:${relay.port}/api/status`, {
+      headers: { Authorization: `Bearer ${attach.cdpToken}` },
+    });
+    expect(revoked.status).toBe(401);
+    // With the mount forgotten, re-attaching actually reaches the extension again.
+    await attachTab(relay.port, token, 101);
+    expect(ext.attachCalls).toEqual([101, 101]);
   });
 
   it("refuses Target.createTarget for a tab-scoped client but keeps the global scope working", async () => {
