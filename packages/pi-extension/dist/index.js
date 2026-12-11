@@ -4680,7 +4680,7 @@ function formatBrowserContextMessage(resolved, options) {
   return lines.join("\n");
 }
 
-// src/relay-client.ts
+// ../relay-client/dist/client.js
 import { spawn as spawn2 } from "node:child_process";
 import fs3 from "node:fs";
 import path3 from "node:path";
@@ -4793,7 +4793,7 @@ function rotateRelayToken(configPath = getDefaultRelayConfigPath()) {
   return rotated;
 }
 
-// src/relay-client.ts
+// ../relay-client/dist/client.js
 function resolveRelayCliPath() {
   const here = path3.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -4820,9 +4820,11 @@ var RelayClient = class {
   closed = false;
   epoch = 0;
   listeners;
+  relayCliPath;
   constructor(options) {
     this.configPath = options?.configPath ?? getDefaultRelayConfigPath();
     this.listeners = options?.listeners ?? {};
+    this.relayCliPath = options?.relayCliPath ?? resolveRelayCliPath();
   }
   getConfig() {
     if (!this.config) {
@@ -4848,7 +4850,8 @@ var RelayClient = class {
   }
   getActiveTab() {
     const active = this.tabs.filter((t) => t.active && !t.restricted);
-    if (active.length === 0) return void 0;
+    if (active.length === 0)
+      return void 0;
     active.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
     return active[0];
   }
@@ -4859,7 +4862,8 @@ var RelayClient = class {
       const res = await fetch(`${this.getBaseHttpUrl()}/health`, {
         signal: controller.signal
       });
-      if (!res.ok) return { ok: false };
+      if (!res.ok)
+        return { ok: false };
       const body = await res.json();
       return {
         ok: Boolean(body.ok),
@@ -4882,10 +4886,13 @@ var RelayClient = class {
    */
   async shutdownRunningRelay(tokenOverride, epoch) {
     const my = epoch ?? this.epoch;
-    if (!this.isCurrent(my)) return false;
+    if (!this.isCurrent(my))
+      return false;
     const health = await this.checkHealth(600);
-    if (!this.isCurrent(my)) return false;
-    if (!health.ok) return true;
+    if (!this.isCurrent(my))
+      return false;
+    if (!health.ok)
+      return true;
     const config = this.getConfig();
     const authToken = tokenOverride ?? config.token;
     try {
@@ -4923,13 +4930,15 @@ var RelayClient = class {
   async ensureRelayRunning(options) {
     const my = this.epoch;
     this.config = ensureRelayConfig({ configPath: this.configPath });
-    const cliPath = resolveRelayCliPath();
+    const cliPath = this.relayCliPath;
     const health = await this.checkHealth();
-    if (!this.isCurrent(my)) return false;
+    if (!this.isCurrent(my))
+      return false;
     if (health.ok) {
       if (options?.autoUpgrade !== false && cliPath && health.version && health.version !== PROTOCOL_VERSION) {
         await this.shutdownRunningRelay(void 0, my);
-        if (!this.isCurrent(my)) return false;
+        if (!this.isCurrent(my))
+          return false;
       } else {
         this.relayReachable = true;
         return true;
@@ -4939,17 +4948,14 @@ var RelayClient = class {
       this.relayReachable = false;
       return false;
     }
-    if (!this.isCurrent(my)) return false;
+    if (!this.isCurrent(my))
+      return false;
     try {
-      const child = spawn2(
-        process.execPath,
-        [cliPath, "--quiet", "--config", this.configPath],
-        {
-          detached: true,
-          stdio: "ignore",
-          windowsHide: true
-        }
-      );
+      const child = spawn2(process.execPath, [cliPath, "--quiet", "--config", this.configPath], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true
+      });
       child.unref();
     } catch {
       this.relayReachable = false;
@@ -4958,7 +4964,8 @@ var RelayClient = class {
     const deadline = Date.now() + 4e3;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 150));
-      if (!this.isCurrent(my)) return false;
+      if (!this.isCurrent(my))
+        return false;
       const probe = await this.checkHealth(600);
       if (probe.ok) {
         this.relayReachable = true;
@@ -4976,11 +4983,13 @@ var RelayClient = class {
     const my = ++this.epoch;
     this.closed = false;
     const reachable = await this.ensureRelayRunning({ autoUpgrade: true });
-    if (!this.isCurrent(my)) return false;
+    if (!this.isCurrent(my))
+      return false;
     if (reachable) {
       await this.refreshTabs().catch(() => {
       });
-      if (!this.isCurrent(my)) return false;
+      if (!this.isCurrent(my))
+        return false;
     }
     this.connectEventStream();
     return reachable;
@@ -4990,13 +4999,16 @@ var RelayClient = class {
     this.closed = false;
     this.closeEventStreamOnly();
     await this.shutdownRunningRelay(void 0, my);
-    if (!this.isCurrent(my)) return false;
+    if (!this.isCurrent(my))
+      return false;
     const ok = await this.ensureRelayRunning({ autoUpgrade: false });
-    if (!this.isCurrent(my)) return false;
+    if (!this.isCurrent(my))
+      return false;
     if (ok) {
       await this.refreshTabs().catch(() => {
       });
-      if (!this.isCurrent(my)) return false;
+      if (!this.isCurrent(my))
+        return false;
       this.connectEventStream();
     }
     return ok;
@@ -5036,7 +5048,8 @@ var RelayClient = class {
     }
   }
   connectEventStream() {
-    if (this.closed) return;
+    if (this.closed)
+      return;
     if (this.ws && (this.ws.readyState === wrapper_default.OPEN || this.ws.readyState === wrapper_default.CONNECTING)) {
       return;
     }
@@ -5049,12 +5062,14 @@ var RelayClient = class {
     const ws = new wrapper_default(wsUrl);
     this.ws = ws;
     ws.on("open", () => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws)
+        return;
       this.relayReachable = true;
       this.listeners.onStatusChange?.(this.status, true);
     });
     ws.on("message", (raw) => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws)
+        return;
       let event;
       try {
         event = JSON.parse(raw.toString("utf8"));
@@ -5086,7 +5101,8 @@ var RelayClient = class {
     });
   }
   scheduleReconnect() {
-    if (this.closed || this.reconnectTimer) return;
+    if (this.closed || this.reconnectTimer)
+      return;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.closed) {
@@ -5130,10 +5146,7 @@ var RelayClient = class {
   }
   async attachTab(tabId) {
     try {
-      const res = await this.apiRequest(
-        "POST",
-        `/api/tabs/${tabId}/attach`
-      );
+      const res = await this.apiRequest("POST", `/api/tabs/${tabId}/attach`);
       if (!isCapabilityToken(res.cdpToken)) {
         return {
           ok: false,
@@ -5155,17 +5168,11 @@ var RelayClient = class {
     }
   }
   async detachTab(tabId) {
-    const res = await this.apiRequest(
-      "POST",
-      `/api/tabs/${tabId}/detach`
-    );
+    const res = await this.apiRequest("POST", `/api/tabs/${tabId}/detach`);
     return Boolean(res.detached);
   }
   async detachAll() {
-    const res = await this.apiRequest(
-      "POST",
-      "/api/tabs/detach-all"
-    );
+    const res = await this.apiRequest("POST", "/api/tabs/detach-all");
     return res.detached ?? [];
   }
   dispose() {

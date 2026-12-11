@@ -6,7 +6,7 @@ import {
   type TabInfo,
   type TabMention,
 } from "@pi-browser-tabs/protocol";
-import type { RelayClient } from "./relay-client.js";
+import type { RelayClient } from "@browser-bridge/relay-client";
 
 export interface ResolvedTabMention {
   mention: TabMention;

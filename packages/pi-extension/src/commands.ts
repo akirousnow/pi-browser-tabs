@@ -6,7 +6,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { formatTabToken } from "@pi-browser-tabs/protocol";
-import type { RelayClient } from "./relay-client.js";
+import type { RelayClient } from "@browser-bridge/relay-client";
 import {
   VALID_STATUS_POSITIONS,
   type BrowserStatusController,

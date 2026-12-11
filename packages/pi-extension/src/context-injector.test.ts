@@ -6,7 +6,7 @@ import WebSocket from "ws";
 import type { ExtToRelayMessage, RelayToExtMessage, TabInfo } from "@pi-browser-tabs/protocol";
 import { createRelayServer, writeRelayConfig, type RelayServerInstance } from "@pi-browser-tabs/relay-server";
 import { formatBrowserContextMessage, resolvePromptBrowserContext } from "./context-injector.js";
-import { RelayClient, type RelayAttachResponse } from "./relay-client.js";
+import { RelayClient, type RelayAttachResponse } from "@browser-bridge/relay-client";
 
 const appTab: TabInfo = {
   tabId: 142,

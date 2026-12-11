@@ -3,9 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PROTOCOL_VERSION, type TabInfo } from "@pi-browser-tabs/protocol";
+import { PROTOCOL_VERSION, type RelayStatus, type TabInfo } from "@pi-browser-tabs/protocol";
 import { writeRelayConfig } from "@pi-browser-tabs/relay-server";
-import { RelayClient } from "./relay-client.js";
+import { RelayClient, type RelayClientListeners } from "./client.js";
 
 // Spawning a real relay daemon from a unit test would bind a real port; the seam under test
 // is the epoch guard, not process supervision.
@@ -213,5 +213,157 @@ describe("RelayClient.attachTab capability enforcement", () => {
       cdpTokenExpiresAt: 1_700_000_000_000,
       cdpUrl: "ws://127.0.0.1:19222/cdp/cap_abc123/tab/142",
     });
+  });
+});
+
+// Characterization tests for the pieces another host (the MCP server) will reuse. They pin the
+// shared-relay contract: a client that stops must never take the daemon down with it.
+describe("RelayClient shared-relay contract", () => {
+  let tmpDir: string | null = null;
+  let client: RelayClient | null = null;
+
+  afterEach(() => {
+    client?.dispose();
+    client = null;
+    vi.unstubAllGlobals();
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      tmpDir = null;
+    }
+  });
+
+  function createClient(listeners?: RelayClientListeners): RelayClient {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-relay-client-"));
+    const configPath = path.join(tmpDir, "config.json");
+    writeRelayConfig(
+      { host: "127.0.0.1", port: 19222, token: "pi_client_test_token_123456", updatedAt: Date.now() },
+      configPath,
+    );
+    client = new RelayClient({ configPath, listeners });
+    return client;
+  }
+
+  function routeFetch(handlers: {
+    health?: () => Response;
+    tabs?: () => Response;
+    shutdown?: () => Response;
+    other?: () => Response;
+  }) {
+    const calls: string[] = [];
+    const spy = vi.fn(async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/health")) return handlers.health?.() ?? jsonResponse({ ok: true, version: PROTOCOL_VERSION });
+      if (url.endsWith("/api/tabs")) return handlers.tabs?.() ?? jsonResponse({ tabs: [], status: emptyStatus });
+      if (url.endsWith("/api/shutdown")) return handlers.shutdown?.() ?? jsonResponse({ ok: true });
+      return handlers.other?.() ?? jsonResponse({ ok: true });
+    });
+    vi.stubGlobal("fetch", spy);
+    return { spy, calls };
+  }
+
+  const emptyStatus: RelayStatus = {
+    version: PROTOCOL_VERSION,
+    host: "127.0.0.1",
+    port: 19222,
+    pid: 4242,
+    extensionConnected: true,
+    tabCount: 0,
+    attachedTabIds: [],
+    authMode: "on-demand",
+    blockedDomains: [],
+    idleDetachMinutes: 30,
+  };
+
+  it("never shuts down the shared relay when a host disposes its client", async () => {
+    const relayClient = createClient();
+    const { calls } = routeFetch({});
+    vi.spyOn(relayClient, "connectEventStream").mockImplementation(() => {});
+
+    await expect(relayClient.start()).resolves.toBe(true);
+    relayClient.dispose();
+
+    expect(calls.filter((url) => url.endsWith("/api/shutdown"))).toEqual([]);
+  });
+
+  it("reports relay health details and degrades to ok:false", async () => {
+    const relayClient = createClient();
+
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ ok: true, version: PROTOCOL_VERSION, pid: 111, port: 19222 })));
+    await expect(relayClient.checkHealth()).resolves.toEqual({
+      ok: true,
+      version: PROTOCOL_VERSION,
+      pid: 111,
+      port: 19222,
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 500 })));
+    await expect(relayClient.checkHealth()).resolves.toEqual({ ok: false });
+
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("ECONNREFUSED"); }));
+    await expect(relayClient.checkHealth()).resolves.toEqual({ ok: false });
+  });
+
+  it("hot-upgrades a relay that runs an older protocol version", async () => {
+    const relayClient = createClient();
+    let probe = 0;
+    const { calls } = routeFetch({
+      health: () => {
+        probe += 1;
+        if (probe <= 2) return jsonResponse({ ok: true, version: "0.0.0-old", pid: 999 });
+        if (probe === 3) return jsonResponse({ ok: false });
+        return jsonResponse({ ok: true, version: PROTOCOL_VERSION });
+      },
+    });
+    vi.mocked(spawn).mockClear();
+
+    await expect(relayClient.ensureRelayRunning({ autoUpgrade: true })).resolves.toBe(true);
+
+    expect(calls.some((url) => url.endsWith("/api/shutdown"))).toBe(true);
+    expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes tabs and notifies listeners", async () => {
+    const onTabsChange = vi.fn();
+    const onStatusChange = vi.fn();
+    const relayClient = createClient({ onTabsChange, onStatusChange });
+    routeFetch({
+      tabs: () => jsonResponse({ tabs: [attachedTab], status: { ...emptyStatus, tabCount: 1 } }),
+    });
+
+    const result = await relayClient.refreshTabs();
+
+    expect(result.tabs).toEqual([attachedTab]);
+    expect(relayClient.getTabs()).toEqual([attachedTab]);
+    expect(relayClient.isRelayReachable()).toBe(true);
+    expect(onTabsChange).toHaveBeenCalledWith([attachedTab]);
+    expect(onStatusChange).toHaveBeenCalledWith(expect.objectContaining({ tabCount: 1 }), true);
+  });
+
+  it("surfaces relay error codes when attach is rejected", async () => {
+    const relayClient = createClient();
+    routeFetch({
+      other: () =>
+        new Response(JSON.stringify({ error: "Tab is restricted", errorCode: "TAB_RESTRICTED" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+    await expect(relayClient.attachTab(142)).resolves.toEqual({
+      ok: false,
+      errorCode: "TAB_RESTRICTED",
+      error: "Tab is restricted",
+    });
+  });
+
+  it("detaches a single tab and reports what detach-all released", async () => {
+    const relayClient = createClient();
+    let reply: unknown = { ok: true, detached: true };
+    routeFetch({ other: () => jsonResponse(reply) });
+
+    await expect(relayClient.detachTab(142)).resolves.toBe(true);
+    reply = { ok: true, detached: [142, 143] };
+    await expect(relayClient.detachAll()).resolves.toEqual([142, 143]);
   });
 });

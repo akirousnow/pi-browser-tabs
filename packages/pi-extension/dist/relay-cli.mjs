@@ -4537,12 +4537,19 @@ var ExtHub = class extends EventEmitter {
   }
   async sendCdpCommand(tabId, method, params, sessionId) {
     this.touchTabActivity(tabId);
-    return this.callExt("debugger.sendCommand", {
-      tabId,
-      sessionId,
-      method,
-      params
-    });
+    try {
+      return await this.callExt("debugger.sendCommand", {
+        tabId,
+        sessionId,
+        method,
+        params
+      });
+    } catch (err) {
+      if (err instanceof RelayRpcError && err.code === "DEBUGGER_DETACHED") {
+        this.markTabDetached(tabId, "DEBUGGER_DETACHED");
+      }
+      throw err;
+    }
   }
   async createTab(url, active = false) {
     const tab = await this.callExt("tab.create", { url, active });

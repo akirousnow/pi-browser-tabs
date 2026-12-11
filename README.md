@@ -63,7 +63,9 @@
 - `packages/protocol`：共享协议类型、`$tab:<id>(<host>)` 解析/格式化与受限 URL 校验。
 - `packages/relay-server`：本地共享 CDP Relay 守护进程（监听 `127.0.0.1`，默认端口 `19222`），负责单 Tab 作用域 CDP 路由（`ws://127.0.0.1:<port>/cdp/<capToken>/tab/<tabId>`）、`/json/*` 发现端点、CSWSH 鉴权、能力 Token 签发、空闲回收与热重启。
 - `packages/chrome-extension`：Chrome Manifest V3 扩展，负责标签页实时同步、`chrome.debugger` 按需挂载与命令转发、Popup 配置面板与网页右键菜单管理。
-- `packages/pi-extension`：Pi Coding Agent 扩展，负责 `$` 原生自动补全、`before_agent_start` 上下文注入、`tool_call` 自动挂载兜底、`/browser` 管理命令与 `pi-open-tui` 内联状态渲染。
+- `packages/relay-client`：宿主无关的 Relay 生命周期客户端（探活、自动拉起、协议版本热重启、标签页刷新、能力 Token 挂载）。Pi 扩展与 MCP 入口共用这一份，避免两套"谁是真相"的分歧。
+- `packages/mcp`：宿主无关的 MCP（stdio）入口 `@browser-bridge/mcp`，只做**发现、读取与交接**：列标签页、把某个 Tab 解析成单 Tab 作用域的 CDP 端点、读正文、截图。操控仍交给 `agent-browser`。
+- `packages/pi-extension`：Pi Coding Agent 扩展（第一优先级宿主），负责 `$` 原生自动补全、`before_agent_start` 上下文注入、`tool_call` 自动挂载兜底、`/browser` 管理命令与 `pi-open-tui` 内联状态渲染。
 
 ## 快速开始
 
@@ -110,6 +112,44 @@ pi -e ./packages/pi-extension
 1. 在 Pi 中运行 `/browser token`，显示的 **Relay Token** 会自动复制到剪贴板（默认端口 `19222`，配置文件位于 `~/.pi/browser-relay/config.json`）。
 2. 点击 Chrome 工具栏中的 **Pi Browser Tabs Bridge** 图标，点击 **粘贴并连接**（或手动填入 Token 后点击 **保存并连接**）。
 3. 图标变为绿色 `ON` 且 Pi 状态指示显示 `● Chrome N` 即配对成功。
+
+### 6. 在其他宿主中使用（可选，MCP）
+
+Pi 扩展是最完整的入口；其余支持 MCP 的宿主（Claude Code、Cursor、Codex、Windsurf、Zed 等）可以接入同一个本地 Relay 与同一个 Chrome 扩展。
+
+```bash
+pnpm build   # 产出单文件 packages/mcp/dist/index.mjs（含内置 relay CLI）
+```
+
+在宿主的 MCP 配置里指向这个文件即可（stdio，无需联网）：
+
+```json
+{
+  "mcpServers": {
+    "my-browser": {
+      "command": "node",
+      "args": ["/绝对路径/pi-browser-tabs/packages/mcp/dist/index.mjs"]
+    }
+  }
+}
+```
+
+可用工具：
+
+| 工具 | 用途 |
+|---|---|
+| `my_browser_relay_status` | Relay 是否运行、协议版本、扩展是否连接、可见标签页数 |
+| `my_browser_list_tabs` | 列出标签页（标题 / URL / 域名 / 是否已挂载 / 是否受限），支持过滤与上限 |
+| `my_browser_resolve_tab` | 授权单个 Tab，返回 `cap_` 能力 Token、作用域 CDP 地址与可直接执行的 `agent-browser` 前缀 |
+| `my_browser_read_tab_text` | 通过作用域 CDP 读页面正文（或指定选择器），可选 Markdown 与截断 |
+| `my_browser_screenshot` | 截图（默认 PNG；超过内联预算自动改抓 JPEG q70） |
+
+几条与 Pi 一致的硬约束：
+
+- 所有读取都要先 `attach`，拿到的是**单 Tab 能力 Token**；`manual-allowlist` 模式下不会自动加白，未授权会返回 `TAB_NOT_ALLOWED` / `TAB_RESTRICTED`，需要用户在扩展 Popup 里显式允许。
+- MCP 进程**绝不**调用 `/api/shutdown`：Relay 是共享守护进程，宿主退出只丢弃自己的客户端，停服只能来自 `/browser restart` 或协议热升级。
+- MCP 只做发现 / 读取 / 交接，**操控走 `agent-browser`**（把 `agentBrowserPrefix` 直接拼上子命令即可）。
+- 真 Chrome 的验收脚本：`node scripts/smoke.mjs`（手动跑，不进 CI）。
 
 ## 日常使用
 

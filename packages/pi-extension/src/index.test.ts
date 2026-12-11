@@ -37,7 +37,7 @@ vi.mock("@earendil-works/pi-tui", () => ({
 }));
 
 import piBrowserTabsExtension from "./index.js";
-import type { RelayAttachResponse, RelayClient } from "./relay-client.js";
+import type { RelayAttachResponse, RelayClient } from "@browser-bridge/relay-client";
 
 function createMockPiHost() {
   const busListeners = new Map<string, Array<(data: unknown) => void>>();

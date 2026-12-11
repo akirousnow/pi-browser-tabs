@@ -48,7 +48,13 @@ export interface RelayClientListeners {
   onDebuggerDetached?: (tabId: number, reason: string) => void;
 }
 
-function resolveRelayCliPath(): string | null {
+/**
+ * Locate the relay daemon CLI relative to this module.
+ *
+ * Hosts that ship their own copy of the CLI bundle (the Pi extension copies
+ * `relay-cli.mjs` next to its `dist/index.js`) pass `relayCliPath` instead of relying on this.
+ */
+export function resolveRelayCliPath(): string | null {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(here, "relay-cli.mjs"),
@@ -64,6 +70,13 @@ function resolveRelayCliPath(): string | null {
   return null;
 }
 
+export interface RelayClientOptions {
+  configPath?: string;
+  listeners?: RelayClientListeners;
+  /** Explicit relay CLI entry. When omitted, the CLI is resolved next to this module. */
+  relayCliPath?: string;
+}
+
 export class RelayClient {
   private config: RelayConfigFile | null = null;
   private readonly configPath: string;
@@ -75,10 +88,12 @@ export class RelayClient {
   private closed = false;
   private epoch = 0;
   private listeners: RelayClientListeners;
+  private readonly relayCliPath: string | null;
 
-  constructor(options?: { configPath?: string; listeners?: RelayClientListeners }) {
+  constructor(options?: RelayClientOptions) {
     this.configPath = options?.configPath ?? getDefaultRelayConfigPath();
     this.listeners = options?.listeners ?? {};
+    this.relayCliPath = options?.relayCliPath ?? resolveRelayCliPath();
   }
 
   getConfig(): RelayConfigFile {
@@ -195,7 +210,7 @@ export class RelayClient {
     // followed by /browser on, so a stale flow must neither shut a relay down nor spawn one.
     const my = this.epoch;
     this.config = ensureRelayConfig({ configPath: this.configPath });
-    const cliPath = resolveRelayCliPath();
+    const cliPath = this.relayCliPath;
 
     const health = await this.checkHealth();
     if (!this.isCurrent(my)) return false;

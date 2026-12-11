@@ -7,7 +7,7 @@ import { buildSessionName, extractTabIdsFromCommand } from "@pi-browser-tabs/pro
 import { createBrowserTabAutocompleteProvider } from "./autocomplete.js";
 import { registerBrowserCommand } from "./commands.js";
 import { resolvePromptBrowserContext } from "./context-injector.js";
-import { RelayClient } from "./relay-client.js";
+import { RelayClient } from "@browser-bridge/relay-client";
 import { createBrowserStatusController } from "./status-ui.js";
 
 const AGENT_BROWSER_NEG_CACHE_MS = 30_000;
